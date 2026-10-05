@@ -62,3 +62,12 @@ def test_static_files_and_no_traversal(base):
     assert get(base + "/")[0] == 200
     with pytest.raises(urllib.error.HTTPError):
         get(base + "/../server.py")
+
+
+def test_switch_to_hexa_and_reject_odd_counts(base):
+    assert post(base + "/api/vehicle", {"rotors": 6}) == 200
+    s = wait_for_rec(base, lambda s: s["vehicle"]["rotors"] == 6)
+    assert s["rec"]["thrust_per_rotor_n"] == pytest.approx(s["rec"]["total_thrust_n"] / 6)
+    with pytest.raises(urllib.error.HTTPError):
+        post(base + "/api/vehicle", {"rotors": 5})
+    assert post(base + "/api/vehicle", {"rotors": 4}) == 200

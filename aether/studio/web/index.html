@@ -12,6 +12,7 @@
   <div class="brand"><b>AETHER</b> Studio<span id="vehicle"></span></div>
   <div class="status"><span id="statusPill" class="pill">connecting</span><span id="clock" class="mono"></span></div>
   <div class="tools">
+    <div class="seg" id="rotors" title="airframe layout, X configuration"><button data-v="4">Quad</button><button data-v="6">Hexa</button><button data-v="8">Octo</button></div>
     <div class="seg" id="speed"><button data-v="1">1x</button><button data-v="10">10x</button><button data-v="60">60x</button></div>
     <button id="pause">Pause</button>
     <button id="reset" class="primary">Reset flight</button>
@@ -68,6 +69,7 @@
 </main>
 <footer>Every value is computed by the AETHER chain (pack, ESC, motor, propeller, solved together). The view adds no physics. Simplifications: see <code>aether/sim/flight.py</code>.</footer>
 <script src="uPlot.iife.min.js"></script>
+<script src="vehicles.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

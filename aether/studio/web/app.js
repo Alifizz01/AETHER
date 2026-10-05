@@ -55,6 +55,7 @@ function buildControls() {
     $("#presets").append(h("button", { onclick: async () => { await post("/api/controls", p); syncControls(p); } }, name));
   $("#windFrom").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { post("/api/controls", { wind_from: b.dataset.v }); markSeg("#windFrom", b.dataset.v); } });
   $("#speed").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { post("/api/controls", { speed: +b.dataset.v }); markSeg("#speed", b.dataset.v); } });
+  $("#rotors").addEventListener("click", async (e) => { const b = e.target.closest("button"); if (b) { await post("/api/vehicle", { rotors: +b.dataset.v }); markSeg("#rotors", b.dataset.v); plots = null; $("#c1").replaceChildren(); $("#c2").replaceChildren(); } });
   $("#pause").onclick = () => post("/api/pause", { paused: !(S && S.paused) });
   $("#reset").onclick = () => { post("/api/reset"); particles.length = 0; };
 }
@@ -81,7 +82,8 @@ function dutyGauge(duty) {
 
 function updateInstruments() {
   const st = S, r = st.rec, v = st.vehicle, c = st.controls;
-  $("#vehicle").textContent = `${v.rotors} rotors · ${v.pack} · ${v.propeller}`;
+  markSeg("#rotors", v.rotors);
+  $("#vehicle").textContent = `${{ 4: "Quad", 6: "Hexa", 8: "Octo" }[v.rotors] || v.rotors + " rotors"} · ${v.pack} · ${v.propeller}`;
   $("#packName").textContent = v.pack;
   $("#nRot").textContent = v.rotors;
   const pill = $("#statusPill");
@@ -214,37 +216,16 @@ function drawScene(now) {
     g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(p.x - dir * p.l * sc * (0.4 + shown.wind / 20), p.y); g.stroke();
   }
 
-  // the airframe, side view, rolled into the wind by the computed tilt
+  // the airframe, side view, rolled into the wind by the computed tilt (drawing in vehicles.js)
   const legH = 46 * sc;
   const cx = W * 0.5, cy = flying ? H * 0.44 : ground - legH - 18 * sc;
   const th = (shown.tilt * Math.PI) / 180;
-  if (flying) phase += (r.rpm / 60) * dt * 0.9;   // shown slower than real so the blades stay readable
+  if (flying) phase += (r.rpm / 60) * dt * 0.02;   // blades shown at 2 % of real speed so they stay readable
+  const nr = S ? S.vehicle.rotors : 4;
+  const fit = Math.min(1, 520 / Math.max(205, (112 / Math.sin(Math.PI / nr)) * 1.08 + 112));   // keep wide frames on screen
   g.save(); g.translate(cx, cy); g.rotate(-dir * th);
-  const span = 210 * sc;
-  g.strokeStyle = "#5C6B7C"; g.lineWidth = 7 * sc; g.lineCap = "round";
-  g.beginPath(); g.moveTo(-span, 0); g.lineTo(span, 0); g.stroke();                      // arms
-  g.lineWidth = 4 * sc;
-  for (const s of [-1, 1]) { g.beginPath(); g.moveTo(s * 40 * sc, 14 * sc); g.lineTo(s * 70 * sc, 14 * sc + legH); g.stroke(); }
-  g.fillStyle = "#2A3644"; g.strokeStyle = "#6EC1FF"; g.lineWidth = 1.5;
-  g.beginPath(); g.roundRect(-70 * sc, -18 * sc, 140 * sc, 34 * sc, 9 * sc); g.fill(); g.stroke();           // body
-  g.fillStyle = "#1E2833"; g.beginPath(); g.roundRect(-50 * sc, 16 * sc, 100 * sc, 20 * sc, 4 * sc); g.fill(); // pack
-  g.fillStyle = "#8B96A5"; g.font = `${Math.round(11 * sc + 3)}px Consolas, monospace`; g.textAlign = "center";
-  g.fillText(S ? S.vehicle.pack.split(" ")[0] : "", 0, 28 * sc + 2);
-  g.fillStyle = flying ? "#3DD68C" : "#FF6B66"; g.beginPath(); g.arc(52 * sc, -4 * sc, 3.5 * sc, 0, 7); g.fill();
-  for (const s of [-1, 1]) {
-    const mx = s * span;
-    g.fillStyle = "#3A4756"; g.fillRect(mx - 14 * sc, -24 * sc, 28 * sc, 24 * sc);                         // motor
-    const rx = 118 * sc, ry = 7 * sc, my = -30 * sc;
-    g.fillStyle = flying ? "rgba(110,193,255,0.13)" : "rgba(110,193,255,0.04)";
-    g.beginPath(); g.ellipse(mx, my, rx, ry, 0, 0, 7); g.fill();                                          // rotor disc
-    g.strokeStyle = "#C9D3DE"; g.lineWidth = 3 * sc;
-    for (const k of [0, Math.PI / 2]) {
-      const e = Math.cos(phase * 2 * Math.PI + k) * rx;
-      g.beginPath(); g.moveTo(mx - e, my); g.lineTo(mx + e, my); g.stroke();
-    }
-    if (flying) { g.fillStyle = "#E6EAF0"; g.font = `600 ${Math.round(12 * sc + 4)}px Consolas, monospace`; g.fillText(`${Math.round(r.rpm)} rpm`, mx, my - 14 * sc); }
-  }
-  g.restore(); g.textAlign = "left";
+  drawMultirotor(g, sc * fit, nr, !!flying, phase, flying ? `${Math.round(r.rpm)} rpm` : "");
+  g.restore();
 
   // free-body diagram, to scale, in the world frame
   if (flying && $("#showForces").checked) {

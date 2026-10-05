@@ -121,6 +121,34 @@ with a tolerance, a justification, and the list of parameters it can falsify. Tw
 configurations, so a disagreement can be attributed: config A runs on a fixed supply and
 removes the pack from the loop, config B adds it back.
 
+### Shadow run: the program takes the throttle, the model runs alongside
+
+![shadow run](docs/img/shadow_run.png)
+
+> Produced against the **virtual bench**, whose parameters are deliberately offset from the
+> model (k_e 2 % low, phase resistance 5 % high, a 150 mA controller draw the model lacks).
+> Not hardware data.
+
+On a drone the ESC's throttle comes from the RC receiver through the flight controller. On the
+bench that wire is unplugged and the bench controller generates it instead, so the program **is**
+the pilot. [`hardware/shadow.py`](aether/hardware/shadow.py) plays a throttle profile into the
+bench and, at every tick, runs AETHER on the same throttle and the same supply
+([`model/supply.py`](aether/model/supply.py) for config A). Real and simulated traces are logged side by
+side and graded per signal with the same `summary()`, so the plot says **which** signal disagrees and
+whether it is a wrong parameter (bias) or noise (scatter). In the run above it flags the planted
+current offset as systematic.
+
+```
+python -m aether.analysis.shadow_demo                          # virtual bench
+python -m aether.analysis.shadow_demo --host 192.168.1.50      # a real rig behind the bench server
+```
+
+Guards: the throttle is slew-limited (0.1 per tick), any fault flag or a current over `--i-limit`
+stops the run, and **every exit path commands throttle 0**. `duty_gain` is the knob for the ESC's
+throttle-to-duty map; fit it from a no-load run first. A bench without a propeller needs a load:
+[`model/loads.py`](aether/model/loads.py) has a `Brake` (friction plus eddy-current term), and a fan
+is simply a `Propeller` with the fan's coefficients.
+
 ---
 
 ## Watch it fly: AETHER Studio
@@ -131,7 +159,14 @@ removes the pack from the loop, config B adds it back.
 python -m aether.studio          # opens http://127.0.0.1:8770
 ```
 
-A live view of a quadcopter holding position in wind. You set the **conditions** (payload, wind and
+A live view of a multirotor holding position in wind. **Quad, hexa or octo** (X layout), switched
+from the header: same motor, ESC, propeller and pack, so you see what extra rotors buy (lower rpm
+and current per rotor, more headroom) and what they cost (the frame grows so the props clear;
+add the extra arm mass on the Airframe slider). The airframe is drawn from its real layout: every
+arm at its true angle, seen slightly off-axis, far arms behind the body.
+
+![octocopter in 10 m/s wind](docs/img/studio_octo.png)
+ You set the **conditions** (payload, wind and
 gusts, altitude, air temperature, drag area); the throttle is **computed, never set**, because duty
 is an answer, not an input. Every number on the page comes from the same chain the tests check:
 
@@ -155,13 +190,14 @@ times as fast as a single rotor would.
 
 ```
 pip install -e .
-python -m pytest tests -q                      # 101 tests
+python -m pytest tests -q                      # 107 tests
 
 python aether/analysis/readme_figures.py       # regenerate the figures above
 python aether/analysis/capacity_demo.py        # why capacity is not the OCV curve
 python aether/analysis/load_types_demo.py      # constant R vs constant I vs constant P
 python aether/analysis/mission_demo.py         # fly a phased mission, get endurance and KPIs
 python aether/analysis/bench_sil_demo.py       # SPEC-1 against the virtual bench, full report
+python -m aether.analysis.shadow_demo          # program drives the bench, real vs simulated
 python -m aether.studio                        # the live flight view above
 ```
 
@@ -178,6 +214,8 @@ python -m aether.studio                        # the live flight view above
 | `model/bms.py` | done. estimation, protection, latching faults |
 | `sim/simulator.py` | done. time-stepping missions, stop reasons, KPIs |
 | `hardware/` | done. bench interface, virtual bench, socket client/server, ASCII and JSON protocol |
+| `hardware/shadow.py` | done. program-driven throttle, model alongside, bias vs scatter per signal |
+| `model/loads.py`, `model/supply.py` | done. bench brake load, lab supply for config A |
 | `analysis/validate.py` | done. freeze, compare, bias vs scatter |
 | `missions/spec_1.json` | draft. bench correlation spec, 5 requirements |
 | thermal propagation | **not started.** temperature exists per block, not through the chain |

@@ -11,6 +11,7 @@ air) and draws what LiveFlight computes. It contains no physics of its own.
     POST /api/controls    {"wind_ms": 8, "payload_kg": 0.3, ...}
     POST /api/reset       full pack, clock to zero
     POST /api/pause       {"paused": true}
+    POST /api/vehicle     {"rotors": 6}   rebuild as quad / hexa / octo, same motor, ESC, prop and pack
 """
 import argparse
 import json
@@ -99,6 +100,13 @@ class Handler(BaseHTTPRequestHandler):
                 e.flight.set_controls(**{k: v for k, v in body.items() if k in DEFAULT_CONTROLS})
             elif self.path == "/api/reset":
                 e.flight.reset()
+            elif self.path == "/api/vehicle":
+                n = body.get("rotors")
+                if n not in (4, 6, 8):
+                    return self._send(400, {"error": "rotors must be 4, 6 or 8"})
+                controls = e.flight.controls
+                e.flight = LiveFlight(e.spec, n_rotors=n)
+                e.flight.controls.update(controls)
             elif self.path == "/api/pause":
                 e.paused = bool(body.get("paused"))
             else:

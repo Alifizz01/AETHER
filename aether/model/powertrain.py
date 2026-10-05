@@ -142,9 +142,9 @@ class Powertrain:
             "thrust": prop["thrust"],
             "prop_torque": prop["torque"],
             "prop_power": prop["power"],
-            "tip_speed": prop["tip_speed"],
-            "figure_of_merit": prop["figure_of_merit"],
-            "over_tip_speed": prop["over_tip_speed"],
+            "tip_speed": prop.get("tip_speed", 0.0),
+            "figure_of_merit": prop.get("figure_of_merit", 0.0),
+            "over_tip_speed": prop.get("over_tip_speed", False),
             "torque_residual": point["torque"] - prop["torque"],
         })
         return point
