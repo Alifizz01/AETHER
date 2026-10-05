@@ -1,4 +1,9 @@
-# AETHER
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="AETHER" width="330">
+  </picture>
+</p>
 
 **Electric propulsion modelling, pre-sizing and hardware validation.**
 
