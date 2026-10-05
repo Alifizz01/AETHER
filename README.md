@@ -194,6 +194,36 @@ Check against theory: the minimum-drag speed by hand for the demo airframe is
 gap being the propeller efficiency changing with J. The **airframe** numbers in
 [`missions/fixedwing_demo.json`](aether/missions/fixedwing_demo.json) are illustrative, not a measured
 aircraft: `cd0`, `oswald_e` and `cl_max` are the knobs, set them from a glide test or an XFLR5 polar.
+
+### VTOL quadplane: hover and cruise on one battery
+
+![quadplane in cruise, the power chart shows the hand-over from lift rotors to cruise motor](docs/img/studio_vtol.jpg)
+
+```
+python -m aether.studio --vtol           # or press VTOL in the header, then Fly mission
+```
+
+Four lift rotors (the multirotor chain) and one cruise motor (the fixed-wing chain with the measured
+propeller) on **one pack**. [`sim/vtol.py`](aether/sim/vtol.py) flies a whole mission:
+
+```
+climb -> transition -> cruise -> back-transition -> descent
+```
+
+In the transition the wing flies at a set lift coefficient, so its share of the weight grows with
+`V^2` while the rotors carry the rest; the controller holds an acceleration, so the cruise prop must
+give `T = D + m a`. In the back-transition the rotors tilt with the airframe and add whatever braking
+drag does not. Both chains draw from the pack at the same instant there, so each sees the other's
+current ([`RotorShare.i_other`](aether/model/shared_pack.py)) and the bus sags by the total.
+
+Energy is booked per phase. On the default 2 km mission the aircraft spends **47 s of 197 s** in vertical
+flight and uses **52 % of its energy** there: about 306 W in hover against 76 W in cruise. That is the
+quadplane trade in one table, and why mission planners keep the hover legs short.
+
+Stated simplifications: climb and descent are flown at hover thrust (the ideal climb power `W vz` is
+shown, not added, because the static propeller has no axial-inflow data); rotors in edgewise flow are
+treated as in hover; the airframe numbers in [`missions/vtol_demo.json`](aether/missions/vtol_demo.json)
+are illustrative.
  You set the **conditions** (payload, wind and
 gusts, altitude, air temperature, drag area); the throttle is **computed, never set**, because duty
 is an answer, not an input. Every number on the page comes from the same chain the tests check:
@@ -218,7 +248,7 @@ times as fast as a single rotor would.
 
 ```
 pip install -e .
-python -m pytest tests -q                      # 115 tests
+python -m pytest tests -q                      # 121 tests
 
 python aether/analysis/readme_figures.py       # regenerate the figures above
 python aether/analysis/capacity_demo.py        # why capacity is not the OCV curve
@@ -226,7 +256,7 @@ python aether/analysis/load_types_demo.py      # constant R vs constant I vs con
 python aether/analysis/mission_demo.py         # fly a phased mission, get endurance and KPIs
 python aether/analysis/bench_sil_demo.py       # SPEC-1 against the virtual bench, full report
 python -m aether.analysis.shadow_demo          # program drives the bench, real vs simulated
-python -m aether.studio                        # the live flight view above (--plane for the fixed-wing)
+python -m aether.studio                        # the live flight view above (--plane, --vtol)
 ```
 
 ## Status
@@ -246,6 +276,7 @@ python -m aether.studio                        # the live flight view above (--p
 | `model/loads.py`, `model/supply.py` | done. bench brake load, lab supply for config A |
 | `model/propeller_table.py` | done. measured CT(J), CP(J) tables (UIUC), forward flight |
 | `sim/fixedwing.py` | done. drag polar, stall, climb, power vs airspeed, best endurance and range |
+| `sim/vtol.py` | done. quadplane mission, transitions, two chains on one pack, energy per phase |
 | `analysis/validate.py` | done. freeze, compare, bias vs scatter |
 | `missions/spec_1.json` | draft. bench correlation spec, 5 requirements |
 | thermal propagation | **not started.** temperature exists per block, not through the chain |

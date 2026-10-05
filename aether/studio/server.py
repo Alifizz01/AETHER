@@ -7,6 +7,7 @@
 Two kinds of aircraft, switched live from the page header:
     multirotor   quad / hexa / octo holding position in wind      (sim/flight.py)
     fixed_wing   a trainer cruising at a chosen airspeed           (sim/fixedwing.py)
+    vtol         a quadplane flying a whole mission, hover to cruise (sim/vtol.py)
 
 The vehicle (motor, ESC, cell, pack, propeller) comes from a mission JSON in the same format as
 aether/missions/mission_demo.json. The page is only a view: it sets conditions (payload, wind,
@@ -16,7 +17,8 @@ air) and draws what LiveFlight computes. It contains no physics of its own.
     POST /api/controls    {"wind_ms": 8, "payload_kg": 0.3, ...}
     POST /api/reset       full pack, clock to zero
     POST /api/pause       {"paused": true}
-    POST /api/vehicle     {"rotors": 6} quad / hexa / octo, or {"type": "plane"}
+    POST /api/vehicle     {"rotors": 6} quad / hexa / octo, or {"type": "plane"} / {"type": "vtol"}
+    POST /api/launch      vtol only: fly the mission (again)
     GET  /api/sweep       fixed-wing only: pack power vs airspeed, stall to 2.5x stall
 """
 import argparse
@@ -28,22 +30,27 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from aether.sim import fixedwing
+from aether.sim import fixedwing, vtol
 from aether.sim.flight import DEFAULT_CONTROLS, LiveFlight
 
 WEB = os.path.abspath(os.path.join(os.path.dirname(__file__), "web"))
 DEMO = Path(__file__).resolve().parent.parent / "missions" / "mission_demo.json"
 PLANE = Path(__file__).resolve().parent.parent / "missions" / "fixedwing_demo.json"
+VTOL = Path(__file__).resolve().parent.parent / "missions" / "vtol_demo.json"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 
 
 class Engine:
     """Runs LiveFlight or LiveCruise in real time (scaled by controls['speed']) on a background thread."""
 
-    def __init__(self, spec, n_rotors=4, plane_spec=None, plane=False):
+    def __init__(self, spec, n_rotors=4, plane_spec=None, plane=False, vtol_mode=False):
         self.spec = spec
         self.plane_spec = plane_spec or json.loads(PLANE.read_text(encoding="utf-8"))
-        self.flight = fixedwing.LiveCruise(self.plane_spec) if plane else LiveFlight(spec, n_rotors=n_rotors)
+        self.vtol_spec = json.loads(VTOL.read_text(encoding="utf-8"))
+        if vtol_mode:
+            self.flight = vtol.LiveVTOL(self.vtol_spec)
+        else:
+            self.flight = fixedwing.LiveCruise(self.plane_spec) if plane else LiveFlight(spec, n_rotors=n_rotors)
         self.sweep_cache = (None, None)
         self.lock = threading.Lock()
         self.paused = False
@@ -64,6 +71,10 @@ class Engine:
     def plane(self):
         return isinstance(self.flight, fixedwing.LiveCruise)
 
+    @property
+    def vtol(self):
+        return isinstance(self.flight, vtol.LiveVTOL)
+
     def sweep(self):
         """Cached: only recomputed when a control that moves the curve changes (about 2 s)."""
         with self.lock:
@@ -76,6 +87,14 @@ class Engine:
     def state(self):
         with self.lock:
             f = self.flight
+            if self.vtol:
+                s = self.vtol_spec
+                return {"kind": "vtol", "status": f.status, "reason": f.reason, "paused": self.paused, "t": f.t,
+                        "phase": f.phase, "controls": f.controls, "rec": f.last, "history": f.history[-600:],
+                        "vehicle": {"title": s["_meta"]["title"], "pack": f"{s['pack']['n_series']}S{s['pack']['n_parallel']}P "
+                                    f"{s['cell']['chemistry']} {s['cell']['capacity_ah']} Ah cells",
+                                    "lift_prop": s["propeller"]["name"], "cruise_prop": s["propeller_table"]["name"],
+                                    "airframe": s["airframe"], "pack_mass_kg": f.pack.mass_kg()}}
             if self.plane:
                 s = self.plane_spec
                 return {"kind": "fixed_wing", "status": f.status, "reason": f.reason, "paused": self.paused, "t": f.t,
@@ -133,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
         e = self.engine
         with e.lock:
             if self.path == "/api/controls":
-                allowed = fixedwing.DEFAULT_CONTROLS if e.plane else DEFAULT_CONTROLS
+                allowed = vtol.DEFAULT_CONTROLS if e.vtol else fixedwing.DEFAULT_CONTROLS if e.plane else DEFAULT_CONTROLS
                 e.flight.set_controls(**{k: v for k, v in body.items() if k in allowed})
             elif self.path == "/api/reset":
                 e.flight.reset()
@@ -141,13 +160,20 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("type") == "plane":
                     if not e.plane:
                         e.flight = fixedwing.LiveCruise(e.plane_spec)
+                elif body.get("type") == "vtol":
+                    if not e.vtol:
+                        e.flight = vtol.LiveVTOL(e.vtol_spec)
                 else:
                     n = body.get("rotors")
                     if n not in (4, 6, 8):
                         return self._send(400, {"error": "rotors must be 4, 6 or 8, or type plane"})
-                    controls = {} if e.plane else e.flight.controls
+                    controls = {} if (e.plane or e.vtol) else e.flight.controls
                     e.flight = LiveFlight(e.spec, n_rotors=n)
                     e.flight.controls.update(controls)
+            elif self.path == "/api/launch":
+                if not e.vtol:
+                    return self._send(400, {"error": "launch is for the vtol mission"})
+                e.flight.launch()
             elif self.path == "/api/pause":
                 e.paused = bool(body.get("paused"))
             else:
@@ -171,11 +197,12 @@ def main(argv=None):
     p.add_argument("--mission", default=str(DEMO), help="vehicle JSON (motor, inverter, cell, pack, propeller)")
     p.add_argument("--rotors", type=int, default=4)
     p.add_argument("--plane", action="store_true", help="start on the fixed-wing")
+    p.add_argument("--vtol", action="store_true", help="start on the quadplane mission")
     p.add_argument("--port", type=int, default=8770)
     p.add_argument("--no-browser", action="store_true")
     a = p.parse_args(argv)
     spec = json.loads(Path(a.mission).read_text(encoding="utf-8"))
-    Handler.engine = Engine(spec, a.rotors, plane=a.plane)
+    Handler.engine = Engine(spec, a.rotors, plane=a.plane, vtol_mode=a.vtol)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     url = f"http://127.0.0.1:{a.port}/"
     print(f"AETHER Studio on {url}  (Ctrl+C to stop)")

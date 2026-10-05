@@ -12,7 +12,7 @@
   <div class="brand"><b>AETHER</b> Studio<span id="vehicle"></span></div>
   <div class="status"><span id="statusPill" class="pill">connecting</span><span id="clock" class="mono"></span></div>
   <div class="tools">
-    <div class="seg" id="rotors" title="airframe layout, X configuration"><button data-v="4">Quad</button><button data-v="6">Hexa</button><button data-v="8">Octo</button><button data-v="plane">Plane</button></div>
+    <div class="seg" id="rotors" title="airframe layout, X configuration"><button data-v="4">Quad</button><button data-v="6">Hexa</button><button data-v="8">Octo</button><button data-v="plane">Plane</button><button data-v="vtol">VTOL</button></div>
     <div class="seg" id="speed"><button data-v="1">1x</button><button data-v="10">10x</button><button data-v="60">60x</button></div>
     <button id="pause">Pause</button>
     <button id="reset" class="primary">Reset</button>
@@ -28,7 +28,7 @@
       <label class="toggle"><input type="checkbox" id="showForces" checked> force vectors</label>
     </div>
     <div class="charts">
-      <div class="chart"><h4>Pack: state of charge [%] and voltage [V]</h4><div id="c1"></div></div>
+      <div class="chart"><h4 id="c1t">Pack: state of charge [%] and voltage [V]</h4><div id="c1"></div></div>
       <div class="chart"><h4 id="c2t">Pack current [A], tilt [deg], wind [m/s]</h4><div id="c2"></div></div>
     </div>
   </section>
@@ -46,7 +46,7 @@
         <div class="kv grow" id="rotor"></div>
       </div>
       <div class="meter"><span id="m1t">Thrust vs full throttle</span><div class="bar"><i id="thrustBar"></i><em id="thrustMark"></em></div><b id="thrustTxt" class="mono"></b></div>
-      <div class="meter"><span>Tip speed vs limit</span><div class="bar"><i id="tipBar"></i></div><b id="tipTxt" class="mono"></b></div>
+      <div class="meter"><span id="m2t">Tip speed vs limit</span><div class="bar"><i id="tipBar"></i></div><b id="tipTxt" class="mono"></b></div>
     </div>
     <div class="card">
       <h3>Where the power goes</h3>
@@ -71,6 +71,7 @@
 <script src="uPlot.iife.min.js"></script>
 <script src="vehicles.js"></script>
 <script src="plane.js"></script>
+<script src="vtol.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -57,9 +57,9 @@ function buildControls() {
   $("#speed").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { post("/api/controls", { speed: +b.dataset.v }); markSeg("#speed", b.dataset.v); } });
   $("#rotors").addEventListener("click", async (e) => {
     const b = e.target.closest("button"); if (!b) return;
-    const toPlane = b.dataset.v === "plane";
-    await post("/api/vehicle", toPlane ? { type: "plane" } : { rotors: +b.dataset.v });
-    if (toPlane !== PLANE) return location.reload();          // other kind of aircraft: other controls
+    const val = b.dataset.v, kindNew = isNaN(+val) ? val : "multi", kindNow = PLANE ? "plane" : VTOL ? "vtol" : "multi";
+    await post("/api/vehicle", kindNew === "multi" ? { rotors: +val } : { type: val });
+    if (kindNew !== kindNow) return location.reload();       // other kind of aircraft: other controls
     markSeg("#rotors", b.dataset.v); plots = null; $("#c1").replaceChildren(); $("#c2").replaceChildren();
   });
   $("#pause").onclick = () => post("/api/pause", { paused: !(S && S.paused) });
@@ -88,6 +88,7 @@ function dutyGauge(duty) {
 
 function updateInstruments() {
   if (PLANE) return updatePlane();
+  if (VTOL) return updateVtol();
   const st = S, r = st.rec, v = st.vehicle, c = st.controls;
   markSeg("#rotors", v.rotors);
   $("#vehicle").textContent = `${{ 4: "Quad", 6: "Hexa", 8: "Octo" }[v.rotors] || v.rotors + " rotors"} · ${v.pack} · ${v.propeller}`;
@@ -144,6 +145,7 @@ function syncControlsOnce(c) { if (!controlsSynced) { syncControls(c); controlsS
 // ------------------------------------------------------------------ plots
 function updatePlots() {
   if (PLANE) return updatePlanePlots();
+  if (VTOL) return updateVtolPlots();
   const hst = S.history;
   if (!hst.length) return;
   const t = hst.map((x) => x.t);
@@ -183,6 +185,7 @@ function arrow(g, x0, y0, x1, y1, color, label, labelSide = 1, lx = null, ly = n
 
 function drawScene(now) {
   if (PLANE) { drawPlaneScene(now); return requestAnimationFrame(drawScene); }
+  if (VTOL) { drawVtolScene(now); return requestAnimationFrame(drawScene); }
   const cv = $("#scene"), g = cv.getContext("2d");
   const dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth, H = cv.clientHeight;
@@ -266,7 +269,11 @@ async function poll() {
   } catch (e) { $("#statusPill").textContent = "no server"; }
 }
 (async () => {
-  try { if ((await (await fetch("/api/state")).json()).kind === "fixed_wing") setupPlane(); } catch (e) { /* poll() reports it */ }
+  try {
+    const kind = (await (await fetch("/api/state")).json()).kind;
+    if (kind === "fixed_wing") setupPlane();
+    if (kind === "vtol") setupVtol();
+  } catch (e) { /* poll() reports it */ }
   buildControls();
   poll();
 })();

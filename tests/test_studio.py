@@ -81,3 +81,12 @@ def test_switch_to_the_plane_and_back(base):
     assert sweep["v_stall_ms"] > 0 and len(sweep["points"]) > 5
     assert post(base + "/api/vehicle", {"rotors": 4}) == 200
     wait_for_rec(base, lambda s: s["kind"] == "multirotor")
+
+
+def test_vtol_mode_launches(base):
+    assert post(base + "/api/vehicle", {"type": "vtol"}) == 200
+    assert post(base + "/api/controls", {"altitude_m": 10, "climb_ms": 4}) == 200
+    assert post(base + "/api/launch", {}) == 200
+    s = wait_for_rec(base, lambda s: s["kind"] == "vtol" and s["rec"]["phase"] == "CLIMB")
+    assert s["rec"]["rotor_thrust_n"] == pytest.approx(s["rec"]["weight_n"], rel=1e-3)
+    assert post(base + "/api/vehicle", {"rotors": 4}) == 200

@@ -14,39 +14,49 @@ every call is forwarded to the real pack with the current scaled up to the total
 # simplification: all rotors identical and equally loaded. Valid for hover and for steady
 # station-keeping in wind, where the attitude controller shares thrust evenly. Not valid for
 # yaw manoeuvres or a failed motor.
+
+i_other: current drawn from the same pack by something else at the same moment, e.g. the
+cruise motor of a quadplane while its lift rotors are still running. The bus then sags by
+everything together, and the heat is shared in proportion to current.
 """
 
 
 class RotorShare:
-    def __init__(self, pack, n_rotors):
+    def __init__(self, pack, n_rotors, i_other=0.0):
         if int(n_rotors) != n_rotors or n_rotors < 1:
             raise ValueError(f"n_rotors must be a positive integer, got {n_rotors}")
         self.pack = pack
         self.n = int(n_rotors)
+        self.i_other = i_other
+
+    def _total(self, i_rotor):
+        return self.n * i_rotor + self.i_other
 
     def __repr__(self):
         return f"RotorShare(1 of {self.n} rotors on {self.pack!r})"
 
     # what Powertrain and Simulator ask of a pack, with the rotor current scaled to the total
     def terminal_voltage(self, i_rotor):
-        return self.pack.terminal_voltage(self.n * i_rotor)
+        return self.pack.terminal_voltage(self._total(i_rotor))
 
     def sag(self, i_rotor):
-        return self.pack.sag(self.n * i_rotor)
+        return self.pack.sag(self._total(i_rotor))
 
     def p_loss(self, i_rotor):
-        """This rotor's share of the pack heat. Summed over all rotors it is the whole pack's."""
-        return self.pack.p_loss(self.n * i_rotor) / self.n
+        """This rotor's share of the pack heat, in proportion to its current. Summed over every
+        consumer it is the whole pack's."""
+        total = self._total(i_rotor)
+        return self.pack.p_loss(total) * i_rotor / total if total > 0 else 0.0
 
     def discharge(self, i_rotor, dt):
         """Drains the shared pack by the total current. Call once per timestep, not once per rotor."""
         return self.pack.discharge(self.n * i_rotor, dt)
 
     def temperature(self, i_rotor, ambient_c=25.0):
-        return self.pack.temperature(self.n * i_rotor, ambient_c)
+        return self.pack.temperature(self._total(i_rotor), ambient_c)
 
     def over_current(self, i_rotor):
-        return self.pack.over_current(self.n * i_rotor)
+        return self.pack.over_current(self._total(i_rotor))
 
     def u_ocv(self):
         return self.pack.u_ocv()

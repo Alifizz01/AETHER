@@ -162,3 +162,31 @@ function drawPlane(g, sc, spinning, phase) {
     g.lineTo(S(244), S(tip)); g.quadraticCurveTo(S(247), S(tip * 0.5), S(245), 0); g.closePath(); g.fill();
   }
 }
+
+// Quadplane: the trainer above plus two booms under the wing, each with a lift rotor at
+// either end. Seen from the side the two booms overlap; the far one is drawn darker, behind.
+function drawQuadplane(g, sc, liftOn, liftPhase, fwdOn, fwdPhase) {
+  const S = (v) => v * sc;
+  function boom(dy, dx, shade) {
+    line(g, [[S(-175 + dx), S(-44 + dy)], [S(175 + dx), S(-44 + dy)]], S(7), shade ? "#2b333d" : "#1d232b");
+    for (const x of [-175 + dx, 175 + dx]) {
+      const y = -44 + dy;
+      g.fillStyle = lin(g, S(x - 13), 0, S(x + 13), 0, [[0, shade ? "#5d6b7a" : "#3a4552"], [0.45, shade ? "#cfd8e2" : "#6c7a88"], [1, shade ? "#46525f" : "#2c3540"]]);
+      g.beginPath(); g.roundRect(S(x - 13), S(y - 20), S(26), S(15), S(3)); g.fill();
+      const py = y - 24, rx = 60;
+      if (liftOn) {
+        g.fillStyle = `rgba(200,215,230,${shade ? 0.18 : 0.1})`;
+        g.beginPath(); g.ellipse(S(x), S(py), S(rx), S(4), 0, 0, 7); g.fill();
+      }
+      const e = Math.cos(liftPhase * 2 * Math.PI + (shade ? 0 : 1.1) + x) * rx;
+      g.fillStyle = liftOn ? `rgba(30,34,40,${shade ? 0.55 : 0.35})` : (shade ? "#14181d" : "#1d232b");
+      for (const sgn of [-1, 1]) {
+        g.beginPath(); g.moveTo(S(x), S(py - 2)); g.quadraticCurveTo(S(x + sgn * e * 0.45), S(py - 3.5), S(x + sgn * e), S(py - 0.8));
+        g.lineTo(S(x + sgn * e), S(py + 0.8)); g.quadraticCurveTo(S(x + sgn * e * 0.45), S(py + 2), S(x), S(py + 2)); g.fill();
+      }
+    }
+  }
+  boom(-5, 10, false);                  // far boom, behind the fuselage
+  drawPlane(g, sc, fwdOn, fwdPhase);
+  boom(3, 0, true);                     // near boom, in front
+}
