@@ -123,17 +123,46 @@ removes the pack from the loop, config B adds it back.
 
 ---
 
+## Watch it fly: AETHER Studio
+
+![AETHER Studio](docs/img/studio.png)
+
+```
+python -m aether.studio          # opens http://127.0.0.1:8770
+```
+
+A live view of a quadcopter holding position in wind. You set the **conditions** (payload, wind and
+gusts, altitude, air temperature, drag area); the throttle is **computed, never set**, because duty
+is an answer, not an input. Every number on the page comes from the same chain the tests check:
+
+- **Free-body diagram to scale**: weight, drag and thrust in newtons, the tilt into the wind
+  (`tilt = atan(D / W)`), rotor speed from the solved operating point.
+- **Instruments**: bus voltage under load, pack current, cell temperature, endurance at this load,
+  duty, thrust headroom against full throttle, tip speed against its limit, and where every watt goes
+  (shaft, motor, ESC, pack).
+- **Plots** of state of charge, voltage, current, tilt and wind over the flight.
+
+Two pieces of physics were added for it, both in [`aether/sim/flight.py`](aether/sim/flight.py) with
+their simplifications stated: ISA air density from altitude and temperature, and steady
+station-keeping in wind (`T = sqrt(W^2 + D^2)`), with the drag area `cda_m2` as the calibration knob.
+All four rotors draw from **one pack** through
+[`RotorShare`](aether/model/shared_pack.py), so the bus sags by the total current and drains four
+times as fast as a single rotor would.
+
+---
+
 ## Quick start
 
 ```
 pip install -e .
-python -m pytest tests -q                      # 86 tests
+python -m pytest tests -q                      # 101 tests
 
 python aether/analysis/readme_figures.py       # regenerate the figures above
 python aether/analysis/capacity_demo.py        # why capacity is not the OCV curve
 python aether/analysis/load_types_demo.py      # constant R vs constant I vs constant P
 python aether/analysis/mission_demo.py         # fly a phased mission, get endurance and KPIs
 python aether/analysis/bench_sil_demo.py       # SPEC-1 against the virtual bench, full report
+python -m aether.studio                        # the live flight view above
 ```
 
 ## Status

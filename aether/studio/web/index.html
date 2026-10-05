@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AETHER Studio</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="uPlot.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><b>AETHER</b> Studio<span id="vehicle"></span></div>
+  <div class="status"><span id="statusPill" class="pill">connecting</span><span id="clock" class="mono"></span></div>
+  <div class="tools">
+    <div class="seg" id="speed"><button data-v="1">1x</button><button data-v="10">10x</button><button data-v="60">60x</button></div>
+    <button id="pause">Pause</button>
+    <button id="reset" class="primary">Reset flight</button>
+  </div>
+</header>
+
+<main>
+  <section class="left">
+    <div class="view">
+      <canvas id="scene"></canvas>
+      <div class="wind-card" id="windCard"></div>
+      <div class="banner" id="banner" hidden></div>
+      <label class="toggle"><input type="checkbox" id="showForces" checked> force vectors</label>
+    </div>
+    <div class="charts">
+      <div class="chart"><h4>Pack: state of charge [%] and voltage [V]</h4><div id="c1"></div></div>
+      <div class="chart"><h4>Pack current [A], tilt [deg], wind [m/s]</h4><div id="c2"></div></div>
+    </div>
+  </section>
+
+  <section class="right">
+    <div class="card">
+      <h3>Battery <span class="sub" id="packName"></span></h3>
+      <div class="soc"><div class="soc-bar"><i id="socFill"></i></div><b id="socPct" class="mono"></b></div>
+      <div class="kv" id="battery"></div>
+    </div>
+    <div class="card">
+      <h3>Rotor <span class="sub">(each of <span id="nRot"></span>)</span></h3>
+      <div class="rotor-row">
+        <svg id="dutyGauge" viewBox="0 0 120 76" width="140"></svg>
+        <div class="kv grow" id="rotor"></div>
+      </div>
+      <div class="meter"><span>Thrust vs full throttle</span><div class="bar"><i id="thrustBar"></i><em id="thrustMark"></em></div><b id="thrustTxt" class="mono"></b></div>
+      <div class="meter"><span>Tip speed vs limit</span><div class="bar"><i id="tipBar"></i></div><b id="tipTxt" class="mono"></b></div>
+    </div>
+    <div class="card">
+      <h3>Where the power goes</h3>
+      <div class="flow" id="flowBar"></div>
+      <div class="kv" id="flow"></div>
+    </div>
+    <div class="card">
+      <h3>Attitude and air</h3>
+      <div class="kv" id="attitude"></div>
+    </div>
+    <div class="card warn-card" id="warnCard" hidden><h3>Warnings</h3><ul id="warnings"></ul></div>
+
+    <div class="card controls">
+      <h3>Conditions <span class="sub">the throttle is computed, not set</span></h3>
+      <div class="presets" id="presets"></div>
+      <div id="sliders"></div>
+      <div class="ctl"><span>Wind from</span><div class="seg" id="windFrom"><button data-v="left">left</button><button data-v="right">right</button></div></div>
+    </div>
+  </section>
+</main>
+<footer>Every value is computed by the AETHER chain (pack, ESC, motor, propeller, solved together). The view adds no physics. Simplifications: see <code>aether/sim/flight.py</code>.</footer>
+<script src="uPlot.iife.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

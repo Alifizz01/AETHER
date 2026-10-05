@@ -14,3 +14,7 @@ dev = ["pytest"]
 
 [tool.setuptools.packages.find]
 include = ["aether*"]
+
+[tool.setuptools.package-data]
+"aether.studio" = ["web/*"]
+"aether.missions" = ["*.json"]

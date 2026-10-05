@@ -19,6 +19,22 @@ class Powertrain:
         self.propeller = propeller
 
     def solve(self, duty, rpm, tol=1e-9, max_iter=200, relaxation=0.5):
+        """Electrical operating point at this duty and shaft speed (fixed point on i_dc).
+
+        If the damped iteration does not settle, it is retried with stronger damping. A stiff
+        source (high pack resistance, e.g. several rotors on one pack) makes each correction
+        overshoot by more than it recovers; a smaller step always gets inside the basin. The
+        first attempt is unchanged, so every case that converged before converges identically.
+        """
+        last = None
+        for r in (relaxation, relaxation / 2, relaxation / 5, relaxation / 20):
+            try:
+                return self._solve_fixed_point(duty, rpm, tol, max_iter if r == relaxation else 4 * max_iter, r)
+            except NotConverged as e:
+                last = e
+        raise last
+
+    def _solve_fixed_point(self, duty, rpm, tol, max_iter, relaxation):
         i_dc = 0.0
         for iteration in range(1, max_iter + 1):
             u_dc = self.pack.terminal_voltage(i_dc)
