@@ -1,7 +1,12 @@
-"""AETHER Studio: watch a multirotor hold position in wind, every number from the AETHER chain.
+"""AETHER Studio: watch an electric aircraft fly, every number from the AETHER chain.
 
     python -m aether.studio                 # opens http://127.0.0.1:8770
+    python -m aether.studio --plane         # start on the fixed-wing
     python -m aether.studio --mission path/to/vehicle.json --no-browser
+
+Two kinds of aircraft, switched live from the page header:
+    multirotor   quad / hexa / octo holding position in wind      (sim/flight.py)
+    fixed_wing   a trainer cruising at a chosen airspeed           (sim/fixedwing.py)
 
 The vehicle (motor, ESC, cell, pack, propeller) comes from a mission JSON in the same format as
 aether/missions/mission_demo.json. The page is only a view: it sets conditions (payload, wind,
@@ -11,7 +16,8 @@ air) and draws what LiveFlight computes. It contains no physics of its own.
     POST /api/controls    {"wind_ms": 8, "payload_kg": 0.3, ...}
     POST /api/reset       full pack, clock to zero
     POST /api/pause       {"paused": true}
-    POST /api/vehicle     {"rotors": 6}   rebuild as quad / hexa / octo, same motor, ESC, prop and pack
+    POST /api/vehicle     {"rotors": 6} quad / hexa / octo, or {"type": "plane"}
+    GET  /api/sweep       fixed-wing only: pack power vs airspeed, stall to 2.5x stall
 """
 import argparse
 import json
@@ -22,19 +28,23 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from aether.sim import fixedwing
 from aether.sim.flight import DEFAULT_CONTROLS, LiveFlight
 
 WEB = os.path.abspath(os.path.join(os.path.dirname(__file__), "web"))
 DEMO = Path(__file__).resolve().parent.parent / "missions" / "mission_demo.json"
+PLANE = Path(__file__).resolve().parent.parent / "missions" / "fixedwing_demo.json"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 
 
 class Engine:
-    """Runs LiveFlight in real time (scaled by controls['speed']) on a background thread."""
+    """Runs LiveFlight or LiveCruise in real time (scaled by controls['speed']) on a background thread."""
 
-    def __init__(self, spec, n_rotors=4):
+    def __init__(self, spec, n_rotors=4, plane_spec=None, plane=False):
         self.spec = spec
-        self.flight = LiveFlight(spec, n_rotors=n_rotors)
+        self.plane_spec = plane_spec or json.loads(PLANE.read_text(encoding="utf-8"))
+        self.flight = fixedwing.LiveCruise(self.plane_spec) if plane else LiveFlight(spec, n_rotors=n_rotors)
+        self.sweep_cache = (None, None)
         self.lock = threading.Lock()
         self.paused = False
         threading.Thread(target=self._loop, daemon=True).start()
@@ -50,11 +60,33 @@ class Engine:
                     self.flight.step(max(0.05, wall) * self.flight.controls["speed"])
             time.sleep(0.02)
 
+    @property
+    def plane(self):
+        return isinstance(self.flight, fixedwing.LiveCruise)
+
+    def sweep(self):
+        """Cached: only recomputed when a control that moves the curve changes (about 2 s)."""
+        with self.lock:
+            c = self.flight.controls
+            key = tuple(c[k] for k in ("payload_kg", "altitude_m", "temp_c", "climb_ms", "cd0", "oswald_e"))
+            if self.sweep_cache[0] != key:
+                self.sweep_cache = (key, self.flight.sweep_power())
+            return self.sweep_cache[1]
+
     def state(self):
         with self.lock:
             f = self.flight
+            if self.plane:
+                s = self.plane_spec
+                return {"kind": "fixed_wing", "status": f.status, "reason": f.reason, "paused": self.paused, "t": f.t,
+                        "controls": f.controls, "rec": f.last, "history": f.history[-300:],
+                        "vehicle": {"title": s["_meta"]["title"], "pack": f"{s['pack']['n_series']}S{s['pack']['n_parallel']}P "
+                                    f"{s['cell']['chemistry']} {s['cell']['capacity_ah']} Ah cells",
+                                    "pack_mass_kg": f.pack.mass_kg(), "propeller": s["propeller_table"]["name"],
+                                    "motor": s["motor"]["name"], "airframe": s["airframe"], "j_max": f.prop.j_max,
+                                    "tip_speed_max": f.prop.tip_speed_max, "energy_wh": f.full_wh}}
             s = self.spec
-            return {"status": f.status, "reason": f.reason, "paused": self.paused, "t": f.t, "controls": f.controls,
+            return {"kind": "multirotor", "status": f.status, "reason": f.reason, "paused": self.paused, "t": f.t, "controls": f.controls,
                     "rec": f.last, "history": f.history[-300:],
                     "vehicle": {"rotors": f.n, "pack": f"{s['pack']['n_series']}S{s['pack']['n_parallel']}P {s['cell']['chemistry']} "
                                 f"{s['cell']['capacity_ah']} Ah cells", "pack_mass_kg": f.pack.mass_kg(),
@@ -81,6 +113,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/api/state"):
             return self._send(200, _finite(self.engine.state()))
+        if self.path.startswith("/api/sweep"):
+            if not self.engine.plane:
+                return self._send(404, {"error": "the power sweep is for the fixed-wing"})
+            return self._send(200, _finite(self.engine.sweep()))
         rel = self.path.split("?")[0].lstrip("/") or "index.html"
         path = os.path.abspath(os.path.join(WEB, rel))
         if not path.startswith(WEB + os.sep) or not os.path.isfile(path):
@@ -97,16 +133,21 @@ class Handler(BaseHTTPRequestHandler):
         e = self.engine
         with e.lock:
             if self.path == "/api/controls":
-                e.flight.set_controls(**{k: v for k, v in body.items() if k in DEFAULT_CONTROLS})
+                allowed = fixedwing.DEFAULT_CONTROLS if e.plane else DEFAULT_CONTROLS
+                e.flight.set_controls(**{k: v for k, v in body.items() if k in allowed})
             elif self.path == "/api/reset":
                 e.flight.reset()
             elif self.path == "/api/vehicle":
-                n = body.get("rotors")
-                if n not in (4, 6, 8):
-                    return self._send(400, {"error": "rotors must be 4, 6 or 8"})
-                controls = e.flight.controls
-                e.flight = LiveFlight(e.spec, n_rotors=n)
-                e.flight.controls.update(controls)
+                if body.get("type") == "plane":
+                    if not e.plane:
+                        e.flight = fixedwing.LiveCruise(e.plane_spec)
+                else:
+                    n = body.get("rotors")
+                    if n not in (4, 6, 8):
+                        return self._send(400, {"error": "rotors must be 4, 6 or 8, or type plane"})
+                    controls = {} if e.plane else e.flight.controls
+                    e.flight = LiveFlight(e.spec, n_rotors=n)
+                    e.flight.controls.update(controls)
             elif self.path == "/api/pause":
                 e.paused = bool(body.get("paused"))
             else:
@@ -129,11 +170,12 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="aether.studio")
     p.add_argument("--mission", default=str(DEMO), help="vehicle JSON (motor, inverter, cell, pack, propeller)")
     p.add_argument("--rotors", type=int, default=4)
+    p.add_argument("--plane", action="store_true", help="start on the fixed-wing")
     p.add_argument("--port", type=int, default=8770)
     p.add_argument("--no-browser", action="store_true")
     a = p.parse_args(argv)
     spec = json.loads(Path(a.mission).read_text(encoding="utf-8"))
-    Handler.engine = Engine(spec, a.rotors)
+    Handler.engine = Engine(spec, a.rotors, plane=a.plane)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     url = f"http://127.0.0.1:{a.port}/"
     print(f"AETHER Studio on {url}  (Ctrl+C to stop)")

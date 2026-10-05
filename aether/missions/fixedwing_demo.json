@@ -1,0 +1,20 @@
+{
+  "_meta": {
+    "vehicle_type": "fixed_wing",
+    "title": "Electric trainer, 1.5 m span, single tractor motor",
+    "note": "Powertrain parts as mission_demo.json on a 3S2P pack. Propeller: MEASURED, UIUC APC SF 10x7. Airframe numbers are ILLUSTRATIVE, typical of a foam trainer of this span, not a measured aircraft: replace cd0, oswald_e and cl_max from a glide test or an XFLR5 polar before trusting a number."
+  },
+  "motor": {"name": "Test Motor", "k_e": 0.0106, "R_phase": 0.05, "i_no_load": 0.8, "pole_pairs": 7,
+            "i_max": 35, "v_max": 26.0, "r_thermal": 0.5},
+  "inverter": {"name": "Test Inverter", "i_max": 45, "u_max": 30.0, "r_ds_on": 0.004, "n_conducting": 2,
+               "f_sw": 20000, "e_sw": 5e-5, "u_sw_ref": 26.0, "i_sw_ref": 40.0},
+  "cell": {"chemistry": "NMC", "capacity_ah": 3.0, "r_internal": 0.020, "u_full": 4.2, "u_empty": 3.0,
+           "i_max": 35.0, "r_thermal": 0.2},
+  "pack": {"name": "3S2P", "n_series": 3, "n_parallel": 2, "r_wiring": 0.010},
+  "propeller_table": {"name": "APC SF 10x7 (UIUC)", "diameter_in": 10, "pitch_in": 7,
+                      "static_file": "apcsf_10x7_static_kt0827.txt",
+                      "tunnel_files": ["apcsf_10x7_kt0828_3008.txt", "apcsf_10x7_kt0830_3999.txt",
+                                       "apcsf_10x7_kt0831_5003.txt", "apcsf_10x7_kt0833_6006.txt"]},
+  "airframe": {"span_m": 1.5, "wing_area_m2": 0.36, "cd0": 0.035, "oswald_e": 0.8, "cl_max": 1.1,
+               "alpha_l0_deg": -2.0, "dry_mass_kg": 0.75}
+}

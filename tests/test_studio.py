@@ -71,3 +71,13 @@ def test_switch_to_hexa_and_reject_odd_counts(base):
     with pytest.raises(urllib.error.HTTPError):
         post(base + "/api/vehicle", {"rotors": 5})
     assert post(base + "/api/vehicle", {"rotors": 4}) == 200
+
+
+def test_switch_to_the_plane_and_back(base):
+    assert post(base + "/api/vehicle", {"type": "plane"}) == 200
+    s = wait_for_rec(base, lambda s: s["kind"] == "fixed_wing" and s["rec"].get("rpm") is not None)
+    assert s["rec"]["lift_n"] == pytest.approx(s["rec"]["weight_n"])
+    sweep = json.loads(get(base + "/api/sweep")[1])
+    assert sweep["v_stall_ms"] > 0 and len(sweep["points"]) > 5
+    assert post(base + "/api/vehicle", {"rotors": 4}) == 200
+    wait_for_rec(base, lambda s: s["kind"] == "multirotor")

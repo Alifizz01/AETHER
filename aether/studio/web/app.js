@@ -55,7 +55,13 @@ function buildControls() {
     $("#presets").append(h("button", { onclick: async () => { await post("/api/controls", p); syncControls(p); } }, name));
   $("#windFrom").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { post("/api/controls", { wind_from: b.dataset.v }); markSeg("#windFrom", b.dataset.v); } });
   $("#speed").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { post("/api/controls", { speed: +b.dataset.v }); markSeg("#speed", b.dataset.v); } });
-  $("#rotors").addEventListener("click", async (e) => { const b = e.target.closest("button"); if (b) { await post("/api/vehicle", { rotors: +b.dataset.v }); markSeg("#rotors", b.dataset.v); plots = null; $("#c1").replaceChildren(); $("#c2").replaceChildren(); } });
+  $("#rotors").addEventListener("click", async (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    const toPlane = b.dataset.v === "plane";
+    await post("/api/vehicle", toPlane ? { type: "plane" } : { rotors: +b.dataset.v });
+    if (toPlane !== PLANE) return location.reload();          // other kind of aircraft: other controls
+    markSeg("#rotors", b.dataset.v); plots = null; $("#c1").replaceChildren(); $("#c2").replaceChildren();
+  });
   $("#pause").onclick = () => post("/api/pause", { paused: !(S && S.paused) });
   $("#reset").onclick = () => { post("/api/reset"); particles.length = 0; };
 }
@@ -81,6 +87,7 @@ function dutyGauge(duty) {
 }
 
 function updateInstruments() {
+  if (PLANE) return updatePlane();
   const st = S, r = st.rec, v = st.vehicle, c = st.controls;
   markSeg("#rotors", v.rotors);
   $("#vehicle").textContent = `${{ 4: "Quad", 6: "Hexa", 8: "Octo" }[v.rotors] || v.rotors + " rotors"} · ${v.pack} · ${v.propeller}`;
@@ -136,6 +143,7 @@ function syncControlsOnce(c) { if (!controlsSynced) { syncControls(c); controlsS
 
 // ------------------------------------------------------------------ plots
 function updatePlots() {
+  if (PLANE) return updatePlanePlots();
   const hst = S.history;
   if (!hst.length) return;
   const t = hst.map((x) => x.t);
@@ -174,6 +182,7 @@ function arrow(g, x0, y0, x1, y1, color, label, labelSide = 1, lx = null, ly = n
 }
 
 function drawScene(now) {
+  if (PLANE) { drawPlaneScene(now); return requestAnimationFrame(drawScene); }
   const cv = $("#scene"), g = cv.getContext("2d");
   const dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth, H = cv.clientHeight;
@@ -256,8 +265,11 @@ async function poll() {
     if (performance.now() - lastPlot > 800) { updatePlots(); lastPlot = performance.now(); }
   } catch (e) { $("#statusPill").textContent = "no server"; }
 }
-buildControls();
-poll();
+(async () => {
+  try { if ((await (await fetch("/api/state")).json()).kind === "fixed_wing") setupPlane(); } catch (e) { /* poll() reports it */ }
+  buildControls();
+  poll();
+})();
 setInterval(poll, 250);
 requestAnimationFrame(drawScene);
 window.addEventListener("resize", () => { if (plots) plots.forEach((p) => p.setSize({ width: $("#c1").clientWidth, height: 170 })); });

@@ -147,6 +147,9 @@ class Powertrain:
             "over_tip_speed": prop.get("over_tip_speed", False),
             "torque_residual": point["torque"] - prop["torque"],
         })
+        for k in ("advance_ratio", "j_in_data", "eta_prop"):     # forward flight, PropellerTable
+            if k in prop:
+                point[k] = prop[k]
         return point
 
     def shaft_power_error(self, point):

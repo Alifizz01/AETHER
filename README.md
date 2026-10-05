@@ -166,6 +166,34 @@ add the extra arm mass on the Airframe slider). The airframe is drawn from its r
 arm at its true angle, seen slightly off-axis, far arms behind the body.
 
 ![octocopter in 10 m/s wind](docs/img/studio_octo.png)
+
+### Fixed-wing: the same chain, a different question
+
+![fixed-wing trainer cruising into an 8 m/s headwind](docs/img/studio_plane.jpg)
+
+```
+python -m aether.studio --plane          # or press Plane in the header
+```
+
+A multirotor asks the powertrain for **weight**. An aeroplane asks it only for **drag**, because
+the wing carries the weight. The pilot holds an airspeed; [`sim/fixedwing.py`](aether/sim/fixedwing.py)
+turns it into lift coefficient, drag polar (`CD = cd0 + CL^2 / (pi e AR)`), angle of attack and thrust
+needed, and the chain finds the duty. The power-vs-airspeed chart is the aeroplane's signature: induced
+drag falls as `1/V^2`, parasite drag rises as `V^2`, so there is a best speed. **Best endurance** and
+**Best range** read it off that curve (with a 1.2x stall margin); into a headwind best range moves faster,
+the rule pilots are taught.
+
+The one new model is the propeller. A static coefficient is wrong in forward flight: thrust falls as the
+advance ratio `J = V / (n D)` rises. [`model/propeller_table.py`](aether/model/propeller_table.py) uses
+**measured** wind-tunnel tables for the APC Slow Flyer 10x7 from the
+[UIUC Propeller Data Site](https://m-selig.ae.illinois.edu/props/propDB.html), unmodified, in
+[`data/props/uiuc/`](data/props/uiuc). A point past the last measured J is flagged, not trusted.
+
+Check against theory: the minimum-drag speed by hand for the demo airframe is
+`V_md = sqrt(2 W / (rho S sqrt(pi e AR cd0)))` = 8.06 m/s; the model's best-range pick is 7.95 m/s, the
+gap being the propeller efficiency changing with J. The **airframe** numbers in
+[`missions/fixedwing_demo.json`](aether/missions/fixedwing_demo.json) are illustrative, not a measured
+aircraft: `cd0`, `oswald_e` and `cl_max` are the knobs, set them from a glide test or an XFLR5 polar.
  You set the **conditions** (payload, wind and
 gusts, altitude, air temperature, drag area); the throttle is **computed, never set**, because duty
 is an answer, not an input. Every number on the page comes from the same chain the tests check:
@@ -190,7 +218,7 @@ times as fast as a single rotor would.
 
 ```
 pip install -e .
-python -m pytest tests -q                      # 107 tests
+python -m pytest tests -q                      # 115 tests
 
 python aether/analysis/readme_figures.py       # regenerate the figures above
 python aether/analysis/capacity_demo.py        # why capacity is not the OCV curve
@@ -198,7 +226,7 @@ python aether/analysis/load_types_demo.py      # constant R vs constant I vs con
 python aether/analysis/mission_demo.py         # fly a phased mission, get endurance and KPIs
 python aether/analysis/bench_sil_demo.py       # SPEC-1 against the virtual bench, full report
 python -m aether.analysis.shadow_demo          # program drives the bench, real vs simulated
-python -m aether.studio                        # the live flight view above
+python -m aether.studio                        # the live flight view above (--plane for the fixed-wing)
 ```
 
 ## Status
@@ -216,6 +244,8 @@ python -m aether.studio                        # the live flight view above
 | `hardware/` | done. bench interface, virtual bench, socket client/server, ASCII and JSON protocol |
 | `hardware/shadow.py` | done. program-driven throttle, model alongside, bias vs scatter per signal |
 | `model/loads.py`, `model/supply.py` | done. bench brake load, lab supply for config A |
+| `model/propeller_table.py` | done. measured CT(J), CP(J) tables (UIUC), forward flight |
+| `sim/fixedwing.py` | done. drag polar, stall, climb, power vs airspeed, best endurance and range |
 | `analysis/validate.py` | done. freeze, compare, bias vs scatter |
 | `missions/spec_1.json` | draft. bench correlation spec, 5 requirements |
 | thermal propagation | **not started.** temperature exists per block, not through the chain |
