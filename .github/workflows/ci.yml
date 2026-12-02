@@ -1,0 +1,17 @@
+name: ci
+on: [push, pull_request]
+
+jobs:
+  test:
+    name: build and test (C++ libraries)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build nlohmann-json3-dev
+      - name: Configure (without the Qt app)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAETHER_BUILD_APP=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Golden tests against the Python reference
+        run: ctest --test-dir build --output-on-failure

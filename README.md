@@ -1,17 +1,25 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo.svg" alt="AETHER" width="330">
-  </picture>
-</p>
+<p align="center"><img src="assets/mark.svg" alt="" width="84"></p>
 
-**Electric propulsion modelling, pre-sizing and hardware validation.**
+# AETHER
+
+**Electric propulsion modelling, pre-sizing and hardware validation, as a compiled C++ program.**
+
+[![ci](https://github.com/Alifizz01/AETHER/actions/workflows/ci.yml/badge.svg)](https://github.com/Alifizz01/AETHER/actions/workflows/ci.yml)
 
 Sibling framework to [GAIA](https://github.com/Alifizz01/GAIA). GAIA models the energy
 source. AETHER models what it drives.
 
 > In Greek cosmogony Gaia is the earth and Aether is the upper air. Same family,
 > different element.
+
+![AETHER Studio: a quadcopter holding position in 8 m/s wind](docs/img/studio_multirotor.png)
+
+Every view of the program, each one a screenshot it made itself: [docs/GALLERY.md](docs/GALLERY.md).
+
+AETHER is a set of C++17 libraries (cell, pack, inverter, motor, propeller, powertrain, flight
+simulations, bench protocol, validation) and **AETHER Studio**, a Qt 6 desktop program on top
+of them. It was first written in Python with a browser front end. That version is kept in
+[`archive/`](archive) as the reference the C++ is tested against.
 
 ---
 
@@ -20,11 +28,15 @@ source. AETHER models what it drives.
 You give it **one number**, the throttle. It returns the whole chain: where the shaft
 settles, what the pack pays for it, and where every watt went.
 
-```python
-pt = Powertrain(pack, inverter, motor, propeller=prop)
+```cpp
+#include <aether/powertrain.hpp>
+#include <aether/vehicle.hpp>
 
-pt.solve_loaded(duty=0.6)    # -> rpm, thrust, currents, losses, efficiency
-pt.duty_for_thrust(8.0)      # -> the duty a perfect controller would hold
+auto v = aether::load_vehicle("missions/mission_demo.json");
+aether::Powertrain pt(*v->pack, *v->inverter, *v->motor, v->propeller.get());
+
+aether::Point p = pt.solve_loaded(0.6);     // 11336 rpm, 18.20 N, 20.52 A from the pack at 23.76 V
+double duty     = pt.duty_for_thrust(8.0);  // 0.367: the duty a perfect controller would hold for 8 N
 ```
 
 ```
@@ -32,7 +44,6 @@ pt.duty_for_thrust(8.0)      # -> the duty a perfect controller would hold
    (DC)       (DC->AC)      (AC->Nm)     (load)
      ^                                       |
      +-------- POWERTRAIN solves the loop ---+
-                        BMS watches
 ```
 
 Nothing in that chain can be computed first. The pack sags by an amount that depends on
@@ -41,9 +52,77 @@ depends on how hard the propeller resists. `Powertrain` solves the circle.
 
 ---
 
+## AETHER Studio
+
+One window, laid out like the engineering tools it sits next to:
+
+| Area | What it holds |
+|---|---|
+| Toolstrip | SIMULATION, MODEL, HARDWARE, ANALYSIS, VIEW. Every button is also in the menu bar |
+| Model Browser | the vehicle as a tree: pack, cell, ESC, motor, propeller, airframe, environment, bench |
+| Centre | the block diagram, the free-body diagram, and one tab per study |
+| Property Inspector | parameters of the selected block (editable), its controls, its live values |
+| Scopes | four time plots, one unit each |
+| Diagnostic Viewer | every warning once when it appears and once when it clears |
+
+**The block diagram is the model, not a picture of it.** A block exists only if the simulation
+uses that object, and every label on a wire is a field of the simulation record, with its unit.
+Change a parameter in the inspector and the model is rebuilt from the edited spec.
+
+The throttle is **computed, never set**. You set the conditions (payload, wind and gusts,
+altitude, air temperature, drag area), and the chain finds the duty that holds the aircraft
+there.
+
+### Three vehicles on the same chain
+
+**Multirotor** (quad, hexa or octo) holding position in wind. The free-body diagram is drawn to
+scale from the same record: weight, drag, thrust and the tilt into the wind, `tilt = atan(D / W)`.
+
+![Free-body diagram of the quadcopter in wind](docs/img/studio_forces.png)
+
+**Fixed wing.** A multirotor asks the powertrain for **weight**. An aeroplane asks it only for
+**drag**, because the wing carries the weight. The pilot holds an airspeed; the simulation turns
+it into lift coefficient, drag polar (`CD = cd0 + CL^2 / (pi e AR)`), angle of attack and thrust
+needed, and the chain finds the duty. The power curve is the aeroplane's signature: induced drag
+falls as `1/V^2`, parasite drag rises as `V^2`, so there is a best speed.
+
+![Pack power and drag power against airspeed](docs/img/studio_plane_power.png)
+
+**Best endurance** and **best range** are read off that curve, with a 1.2 x stall margin. For the
+demo airframe both land on 7.95 m/s in still air, the first point of the 20 point sweep above
+that margin (stall 6.61 m/s). The minimum-drag speed by hand,
+`V_md = sqrt(2 W / (rho S sqrt(pi e AR cd0)))`, is 8.05 m/s. Into an 8 m/s headwind best range
+moves up to 13.5 m/s while best endurance stays where it was: the rule pilots are taught.
+
+The propeller model changes with it. A static coefficient is wrong in forward flight: thrust
+falls as the advance ratio `J = V / (n D)` rises. `model/propeller_table` uses **measured**
+wind-tunnel tables for the APC Slow Flyer 10x7 from the
+[UIUC Propeller Data Site](https://m-selig.ae.illinois.edu/props/propDB.html), unmodified, in
+[`data/props/uiuc/`](data/props/uiuc). A point past the last measured J is flagged, not trusted.
+
+**VTOL quadplane.** Four lift rotors and one cruise motor on **one pack**, flying a whole
+mission: climb, transition, cruise, back-transition, descent. In the transitions both chains
+draw from the pack at the same instant, so each sees the other's current and the bus sags by
+the total.
+
+![Quadplane in cruise: two chains from one pack](docs/img/studio_vtol.png)
+
+Energy is booked per phase. On the default 2 km mission (197 s) the aircraft uses 1.70 Wh in
+the climb and 2.27 Wh in the descent out of 7.62 Wh: **52 % of its energy in vertical flight**,
+at about 306 W in hover against 76 W in cruise. That is the quadplane trade in one table, and
+why mission planners keep the hover legs short.
+
+Stated simplifications: climb and descent are flown at hover thrust (the static propeller has
+no axial-inflow data); rotors in edgewise flow are treated as in hover; no translational lift
+for the multirotor, so its thrust in wind is slightly conservative. The airframe numbers in
+[`missions/`](missions) are illustrative, not measured aircraft: `cd0`, `oswald_e`, `cl_max`
+and `cda_m2` are the calibration knobs.
+
+---
+
 ## The core idea: one duty in, one operating point out
 
-![operating point](docs/img/operating_point.png)
+![Motor torque lines against the propeller load line](docs/img/study_operating_point.png)
 
 **Motor torque falls with rpm. Propeller torque rises as rpm².** They cross exactly once,
 and that crossing is where the shaft actually settles. Move the throttle and the motor
@@ -51,19 +130,18 @@ line shifts; the crossing slides along the load line.
 
 rpm is therefore not an input. It is an answer.
 
----
-
 ## What the chain does across the throttle range
 
-![chain sweep](docs/img/chain_sweep.png)
+![Chain sweep: speed, thrust, current, bus voltage and efficiency against duty](docs/img/study_chain_sweep.png)
 
 ```
  duty     rpm   thrust    i_dc    u_dc    pack->shaft
-  0.2    4237    2.54 N   1.09 A  25.13 V    78.3 %
-  0.4    7995    9.05 N   6.96 A  24.75 V    82.3 %
-  0.6   11162   17.65 N  19.98 A  23.90 V    78.1 %
-  0.8   13679   26.50 N  39.82 A  22.61 V    72.1 %
-  1.0   15560   34.29 N  64.33 A  21.02 V    65.7 %
+ 0.20    4237    2.54 N   1.09 A  25.13 V    78.3 %
+ 0.35    7108    7.16 N   4.87 A  24.88 V    82.7 %   peak
+ 0.40    7995    9.05 N   6.96 A  24.75 V    82.3 %
+ 0.60   11162   17.65 N  19.98 A  23.90 V    78.1 %
+ 0.80   13679   26.50 N  39.82 A  22.61 V    72.1 %
+ 1.00   15560   34.29 N  64.33 A  21.02 V    65.7 %
 ```
 
 Two results worth noticing, neither of which was put in by hand:
@@ -74,25 +152,20 @@ an output of the model, not an assumption in it.
 
 **The bus collapses from 25.1 V to 21.0 V** across the sweep. That sag is what eventually
 ends a flight: when even full duty cannot hold the required thrust, `duty_for_thrust`
-raises `ThrustUnreachable`. That is not a solver failure, it is the controller running out
+throws `ThrustUnreachable`. That is not a solver failure, it is the controller running out
 of adjustment.
+
+Both studies above run on the fixed demo rig of the figure code, and their tab says so. The
+motor map, the inverter map and the mission study run on the vehicle that is loaded.
 
 ---
 
 ## How it will be proved against hardware
 
-![validation example](docs/img/validation_example.png)
-
-> The measured series in that figure is **synthetic**. It shows the shape a Phase 3 report
-> will take, not a result from hardware.
-
-The whole loop already runs end to end against a **virtual bench**: `aether/hardware/`
-provides a `BenchInterface`, a `VirtualBench` that answers like a real rig, and a socket
-client and server speaking an ASCII or JSON wire protocol. `bench_sil_demo.py` drives
-SPEC-1 through it and writes a full correlation report.
-
-**So the software is ready for hardware.** Swap `VirtualBench` for `SocketBenchClient`
-pointed at a real rig and nothing else changes.
+**No hardware has been measured yet.** Everything in this section runs against a **virtual
+bench**: an emulator whose parameters are deliberately offset from the model (k_e 2 % low,
+phase resistance 5 % high, a 150 mA controller draw the model lacks). The program labels those
+series as virtual bench data wherever it shows them.
 
 The method, and the order matters more than the code:
 
@@ -116,192 +189,124 @@ systematic bias  ->  a parameter in the model is wrong
 scatter          ->  the measurement is noisy, or the rig is not settling
 ```
 
-The requirements live in [`aether/missions/spec_1.json`](aether/missions/spec_1.json), each
-with a tolerance, a justification, and the list of parameters it can falsify. Two
-configurations, so a disagreement can be attributed: config A runs on a fixed supply and
-removes the pack from the loop, config B adds it back.
+![Bench campaign: predicted against measured, bias against scatter, the report](docs/img/study_bench_campaign.png)
+
+The requirements live in [`missions/spec_1.json`](missions/spec_1.json), each with a
+tolerance, a justification, and the list of parameters it can falsify. ANALYSIS > Bench
+Campaign runs SPEC-1 through the whole loop. Against the offset virtual bench 20 of 40 checks
+fail, and the table says which signals are off systematically (bus voltage, speed) and which
+only scatter.
 
 ### Shadow run: the program takes the throttle, the model runs alongside
 
-![shadow run](docs/img/shadow_run.png)
-
-> Produced against the **virtual bench**, whose parameters are deliberately offset from the
-> model (k_e 2 % low, phase resistance 5 % high, a 150 mA controller draw the model lacks).
-> Not hardware data.
+![Shadow run: real against simulated traces and their grades](docs/img/study_shadow_run.png)
 
 On a drone the ESC's throttle comes from the RC receiver through the flight controller. On the
-bench that wire is unplugged and the bench controller generates it instead, so the program **is**
-the pilot. [`hardware/shadow.py`](aether/hardware/shadow.py) plays a throttle profile into the
-bench and, at every tick, runs AETHER on the same throttle and the same supply
-([`model/supply.py`](aether/model/supply.py) for config A). Real and simulated traces are logged side by
-side and graded per signal with the same `summary()`, so the plot says **which** signal disagrees and
-whether it is a wrong parameter (bias) or noise (scatter). In the run above it flags the planted
-current offset as systematic.
+bench that wire is unplugged and the bench controller generates it instead, so the program
+**is** the pilot. HARDWARE > Shadow Run plays a throttle profile into the bench and, at every
+tick, runs the model on the same throttle and the same supply. Real and simulated traces are
+logged side by side and graded per signal, so the result says **which** signal disagrees and
+whether it is a wrong parameter (bias) or noise (scatter). In the run above it flags the
+planted current offset as systematic.
 
-```
-python -m aether.analysis.shadow_demo                          # virtual bench
-python -m aether.analysis.shadow_demo --host 192.168.1.50      # a real rig behind the bench server
-```
+The bench is either the virtual one inside the program or a real rig behind a TCP bridge that
+speaks the ASCII or JSON wire protocol of `hardware/protocol`. The TCP path has been tested on
+loopback only (`aether_studio --bench-server <port>` serves the virtual bench).
 
-Guards: the throttle is slew-limited (0.1 per tick), any fault flag or a current over `--i-limit`
-stops the run, and **every exit path commands throttle 0**. `duty_gain` is the knob for the ESC's
-throttle-to-duty map; fit it from a no-load run first. A bench without a propeller needs a load:
-[`model/loads.py`](aether/model/loads.py) has a `Brake` (friction plus eddy-current term), and a fan
-is simply a `Propeller` with the fan's coefficients.
-
----
-
-## Watch it fly: AETHER Studio
-
-![AETHER Studio](docs/img/studio.png)
-
-```
-python -m aether.studio          # opens http://127.0.0.1:8770
-```
-
-A live view of a multirotor holding position in wind. **Quad, hexa or octo** (X layout), switched
-from the header: same motor, ESC, propeller and pack, so you see what extra rotors buy (lower rpm
-and current per rotor, more headroom) and what they cost (the frame grows so the props clear;
-add the extra arm mass on the Airframe slider). The airframe is drawn from its real layout: every
-arm at its true angle, seen slightly off-axis, far arms behind the body.
-
-![octocopter in 10 m/s wind](docs/img/studio_octo.png)
-
-### Fixed-wing: the same chain, a different question
-
-![fixed-wing trainer cruising into an 8 m/s headwind](docs/img/studio_plane.jpg)
-
-```
-python -m aether.studio --plane          # or press Plane in the header
-```
-
-A multirotor asks the powertrain for **weight**. An aeroplane asks it only for **drag**, because
-the wing carries the weight. The pilot holds an airspeed; [`sim/fixedwing.py`](aether/sim/fixedwing.py)
-turns it into lift coefficient, drag polar (`CD = cd0 + CL^2 / (pi e AR)`), angle of attack and thrust
-needed, and the chain finds the duty. The power-vs-airspeed chart is the aeroplane's signature: induced
-drag falls as `1/V^2`, parasite drag rises as `V^2`, so there is a best speed. **Best endurance** and
-**Best range** read it off that curve (with a 1.2x stall margin); into a headwind best range moves faster,
-the rule pilots are taught.
-
-The one new model is the propeller. A static coefficient is wrong in forward flight: thrust falls as the
-advance ratio `J = V / (n D)` rises. [`model/propeller_table.py`](aether/model/propeller_table.py) uses
-**measured** wind-tunnel tables for the APC Slow Flyer 10x7 from the
-[UIUC Propeller Data Site](https://m-selig.ae.illinois.edu/props/propDB.html), unmodified, in
-[`data/props/uiuc/`](data/props/uiuc). A point past the last measured J is flagged, not trusted.
-
-Check against theory: the minimum-drag speed by hand for the demo airframe is
-`V_md = sqrt(2 W / (rho S sqrt(pi e AR cd0)))` = 8.06 m/s; the model's best-range pick is 7.95 m/s, the
-gap being the propeller efficiency changing with J. The **airframe** numbers in
-[`missions/fixedwing_demo.json`](aether/missions/fixedwing_demo.json) are illustrative, not a measured
-aircraft: `cd0`, `oswald_e` and `cl_max` are the knobs, set them from a glide test or an XFLR5 polar.
-
-### VTOL quadplane: hover and cruise on one battery
-
-![quadplane in cruise, the power chart shows the hand-over from lift rotors to cruise motor](docs/img/studio_vtol.jpg)
-
-```
-python -m aether.studio --vtol           # or press VTOL in the header, then Fly mission
-```
-
-Four lift rotors (the multirotor chain) and one cruise motor (the fixed-wing chain with the measured
-propeller) on **one pack**. [`sim/vtol.py`](aether/sim/vtol.py) flies a whole mission:
-
-```
-climb -> transition -> cruise -> back-transition -> descent
-```
-
-In the transition the wing flies at a set lift coefficient, so its share of the weight grows with
-`V^2` while the rotors carry the rest; the controller holds an acceleration, so the cruise prop must
-give `T = D + m a`. In the back-transition the rotors tilt with the airframe and add whatever braking
-drag does not. Both chains draw from the pack at the same instant there, so each sees the other's
-current ([`RotorShare.i_other`](aether/model/shared_pack.py)) and the bus sags by the total.
-
-Energy is booked per phase. On the default 2 km mission the aircraft spends **47 s of 197 s** in vertical
-flight and uses **52 % of its energy** there: about 306 W in hover against 76 W in cruise. That is the
-quadplane trade in one table, and why mission planners keep the hover legs short.
-
-Stated simplifications: climb and descent are flown at hover thrust (the ideal climb power `W vz` is
-shown, not added, because the static propeller has no axial-inflow data); rotors in edgewise flow are
-treated as in hover; the airframe numbers in [`missions/vtol_demo.json`](aether/missions/vtol_demo.json)
-are illustrative.
- You set the **conditions** (payload, wind and
-gusts, altitude, air temperature, drag area); the throttle is **computed, never set**, because duty
-is an answer, not an input. Every number on the page comes from the same chain the tests check:
-
-- **Free-body diagram to scale**: weight, drag and thrust in newtons, the tilt into the wind
-  (`tilt = atan(D / W)`), rotor speed from the solved operating point.
-- **Instruments**: bus voltage under load, pack current, cell temperature, endurance at this load,
-  duty, thrust headroom against full throttle, tip speed against its limit, and where every watt goes
-  (shaft, motor, ESC, pack).
-- **Plots** of state of charge, voltage, current, tilt and wind over the flight.
-
-Two pieces of physics were added for it, both in [`aether/sim/flight.py`](aether/sim/flight.py) with
-their simplifications stated: ISA air density from altitude and temperature, and steady
-station-keeping in wind (`T = sqrt(W^2 + D^2)`), with the drag area `cda_m2` as the calibration knob.
-All four rotors draw from **one pack** through
-[`RotorShare`](aether/model/shared_pack.py), so the bus sags by the total current and drains four
-times as fast as a single rotor would.
+Guards: the throttle is slew-limited (0.1 per tick), any fault flag or a current over the
+limit stops the run, **every exit path commands throttle 0**, a throttle command that is not
+a number is refused before anything is sent, and the first run on a TCP bench asks for the
+safety checklist below. `duty_gain` is the knob for the ESC's throttle-to-duty map; fit it from
+a no-load run first. A bench without a propeller needs a load: `model/loads` has a `Brake`
+(friction plus eddy-current term), and a fan is simply a `Propeller` with the fan's
+coefficients.
 
 ---
 
-## Quick start
+## How the C++ is verified
+
+The Python version is the reference. Scripts in [`tests/golden`](tests/golden) run it over
+scripted scenarios and write every number to JSON. The C++ tests recompute the same scenarios
+and compare every value (relative tolerance 1e-6, in practice the difference is rounding).
+
+| Layer | Values compared with the Python reference | Largest relative difference |
+|---|---|---|
+| `model` | 22,272 | 1.94e-16 |
+| `sim` | 116,006 | 2.75e-16 |
+| `hardware` | 17,733 | 2.18e-16 |
+| `analysis` | 119,980 | 2.74e-16 |
+
+A fifth test, the app self-test, drives the program without a window: it builds each vehicle,
+steps it through the same code path as the timer, and checks that the values on screen equal
+the values the sim layer returns when called directly. It also runs the TCP bench link against
+a loopback server in both wire modes.
+
+One deliberate deviation from the reference, marked `// safety:` in the code: in the Python a
+throttle command of NaN ended as duty 1.0 on the virtual bench, and the JSON wire mode sent any
+duty unchecked. The C++ refuses both.
+
+Each of the tests can fail: for every golden file a copy with one perturbed value was run and
+rejected.
+
+The program is built and tested on Windows with MinGW g++. On every push a CI job also builds
+the four libraries with GCC on Linux and runs the golden tests there.
+
+---
+
+## Build and run
+
+Windows with [MSYS2](https://www.msys2.org) (UCRT64 environment):
 
 ```
-pip install -e .
-python -m pytest tests -q                      # 121 tests
+pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja \
+          mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-svg mingw-w64-ucrt-x86_64-nlohmann-json
 
-python aether/analysis/readme_figures.py       # regenerate the figures above
-python aether/analysis/capacity_demo.py        # why capacity is not the OCV curve
-python aether/analysis/load_types_demo.py      # constant R vs constant I vs constant P
-python aether/analysis/mission_demo.py         # fly a phased mission, get endurance and KPIs
-python aether/analysis/bench_sil_demo.py       # SPEC-1 against the virtual bench, full report
-python -m aether.analysis.shadow_demo          # program drives the bench, real vs simulated
-python -m aether.studio                        # the live flight view above (--plane, --vtol)
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build                 # 4 golden tests and the app self-test
+
+build/app/aether_studio                # the program
+build/app/aether_studio --vehicle plane
+build/app/aether_studio --vehicle vtol
 ```
 
-## Status
+The libraries build without Qt (`-DAETHER_BUILD_APP=OFF`) and need only a C++17 compiler and
+nlohmann/json, which CMake fetches if it is not installed.
 
-| Module | State |
-|---|---|
-| `model/cell.py` | done. Rint cell, linear or measured OCV table |
-| `model/pack.py` | done. s/p scaling, wiring resistance, sag, energy |
-| `model/motor.py` | done. steady-state PMSM, back-EMF, losses |
-| `model/inverter.py` | done. PWM-averaged, conduction + switching losses |
-| `model/propeller.py` | done. coefficient model, thrust, torque, figure of merit |
-| `model/powertrain.py` | done. electrical and mechanical loops, and the outer thrust loop |
-| `model/bms.py` | done. estimation, protection, latching faults |
-| `sim/simulator.py` | done. time-stepping missions, stop reasons, KPIs |
-| `hardware/` | done. bench interface, virtual bench, socket client/server, ASCII and JSON protocol |
-| `hardware/shadow.py` | done. program-driven throttle, model alongside, bias vs scatter per signal |
-| `model/loads.py`, `model/supply.py` | done. bench brake load, lab supply for config A |
-| `model/propeller_table.py` | done. measured CT(J), CP(J) tables (UIUC), forward flight |
-| `sim/fixedwing.py` | done. drag polar, stall, climb, power vs airspeed, best endurance and range |
-| `sim/vtol.py` | done. quadplane mission, transitions, two chains on one pack, energy per phase |
-| `analysis/validate.py` | done. freeze, compare, bias vs scatter |
-| `missions/spec_1.json` | draft. bench correlation spec, 5 requirements |
-| thermal propagation | **not started.** temperature exists per block, not through the chain |
-| Monte Carlo and sensitivity | **not started.** Phase 2 |
-| `cpp/` | **experimental stub.** one pybind11 binding, CMakeLists not written |
+To get a folder that runs on a Windows machine without MSYS2 (the exe, the Qt and runtime DLLs,
+`data`, `missions`, the licence texts), and a zip of it:
+
+```
+powershell -File tools/package.ps1 -Zip
+```
+
+The script builds, runs the tests, collects every DLL the program imports, and then starts the
+packaged program with a PATH that holds only the Windows folders to prove nothing is missing.
+
+The screenshots in this README are made by the program itself:
+
+```
+powershell -File tools/make_screenshots.ps1
+```
 
 ## Layout
 
 ```
-aether/
-  model/      physics. one module per block. returns numbers, never draws.
-  sim/        the machinery that runs a model through time.
-  hardware/   bench interface: virtual bench, socket transport, wire protocol.
-  missions/   mission profiles and bench specs, as JSON.
-  analysis/   sweeps, checks, validation and figures. imports the rest, never the reverse.
-tests/        one runnable check per piece of logic
-data/         OCV tables as JSON. read the _provenance block before trusting a number
-data/raw/     bench measurements, Phase 3, gitignored
-docs/img/     figures used by this README
-figures/      scratch output, gitignored because it is reproducible
+model/      physics. one module per block: cell, pack, BMS, inverter, motor, propeller, powertrain.
+sim/        the machinery that runs a model through time: mission, multirotor, fixed wing, VTOL.
+hardware/   bench interface, virtual bench, wire protocol, shadow run. no sockets in here.
+analysis/   sweeps, validation against a spec, the data behind every study.
+app/        AETHER Studio (Qt 6 Widgets). draws, never computes physics.
+missions/   vehicle specs, mission profiles and the bench spec, as JSON.
+data/       OCV tables and measured propeller tables. read the provenance before trusting a number.
+tests/      cpp/ the tests, golden/ the reference numbers and the scripts that write them.
+archive/    the Python version and its browser studio, kept as the reference.
 ```
 
-Three rules keep it from rotting:
+Each layer is a static library that links only the layers above it in that list. Three rules
+keep it from rotting:
 
-- **Compute in `model/`, draw in `analysis/`.** A model class never imports matplotlib.
+- **Compute in the libraries, draw in the app.** No library includes a Qt header.
 - **A block knows itself, never its neighbours.** A cell does not know whether it powers a
   motor or a lamp. Interactions belong to `Powertrain`.
 - **Every non-trivial piece of logic leaves a runnable check behind.** Prefer invariants
@@ -309,7 +314,7 @@ Three rules keep it from rotting:
 
 ### On invariants
 
-The strongest tests here need no expected value at all:
+The strongest checks need no expected value at all:
 
 ```
 power balance       P_in = P_out + every loss, at every operating point
@@ -318,9 +323,22 @@ shaft power         at the crossing, the motor's output IS the propeller's input
 lossless limit      set r_ds_on and e_sw to zero, i_dc must equal duty * i_ac exactly
 ```
 
-They hold for any parameter values, so one assert covers the whole operating range. They
-have caught four real defects so far, including pack heat understated by a factor of six
-and a propeller torque that was dimensionally wrong.
+They hold for any parameter values, so one assert covers the whole operating range. In the
+Python version they caught four real defects, including pack heat understated by a factor of
+six and a propeller torque that was dimensionally wrong.
+
+## Status
+
+| Part | State |
+|---|---|
+| `model` | done. Rint cell with linear or measured OCV, pack, PMSM, PWM-averaged inverter, propeller (coefficients and measured tables), powertrain loops, BMS |
+| `sim` | done. phased missions, multirotor in wind, fixed wing cruise and power curve, VTOL mission with two chains on one pack |
+| `hardware` | done. bench interface, virtual bench, ASCII and JSON protocol, shadow run |
+| `analysis` | done. motor and inverter sweeps, freeze / compare / summary, study data |
+| `app` | done. live simulation of three vehicles, studies, bench campaign, shadow run, TCP bench link |
+| validation on a real bench | **not started.** virtual bench only so far |
+| thermal propagation | **not started.** temperature exists per block, not through the chain |
+| Monte Carlo and sensitivity | **not started** |
 
 ## Phases
 
@@ -341,13 +359,13 @@ and a propeller torque that was dimensionally wrong.
 ## Rules for this repo
 
 - **Never claim anything the code does not do.** This project exists to be evidence.
-- Numbers in any write-up come from an actual run, not an estimate. Every figure above is
-  regenerated by a script in `analysis/`.
+- Numbers in any write-up come from an actual run, not an estimate.
 - Physical models keep a **calibration knob** exposed. Real hardware is not ideal.
 - Deliberate simplifications carry a comment naming the ceiling, for example
-  `# simplification: static coefficients, valid for hover and bench, not cruise`.
-- Keep the GAIA licence and attribution consistent with the parent project.
+  `// simplification: static coefficients, valid for hover and bench, not cruise`.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). AETHER Studio links Qt 6 dynamically (LGPL-3.0) and uses
+nlohmann/json (MIT). The propeller tables come from the UIUC Propeller Data Site, see
+[`data/props/uiuc/README.md`](data/props/uiuc/README.md).
