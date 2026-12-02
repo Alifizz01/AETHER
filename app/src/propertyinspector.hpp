@@ -13,6 +13,7 @@ struct Param {
     double value = 0, min = 0, max = 0;
     int decimals = 2;
     bool readOnly = false;
+    QString text = QString();  // shown instead of the number when not empty (a decoded status)
     bool hex = false;      // shown as a hexadecimal number, "0x04" (a status word)
     bool hasValue = true;  // false: no result yet, the cell shows "--"
 };

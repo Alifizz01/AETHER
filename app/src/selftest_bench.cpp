@@ -156,6 +156,7 @@ void testShadowAndStop(Studio& st)
 {
     HardwareController* hw = st.hardware();
     MainWindow& w = st.window();
+    hw->setTestHooks([](int) {}, {}, true);  // the arming wait of a real bench costs no wall time against a virtual bench
 
     // same run, TCP loopback against local, same seed: identical grades (JSON carries full doubles)
     {

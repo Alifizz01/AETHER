@@ -1,6 +1,7 @@
 ﻿#include "hardwarecontroller.hpp"
 
 #include "benchlink.hpp"
+#include "benchstatus.hpp"
 #include "serialbench.hpp"
 #include "diagnosticviewer.hpp"
 #include "mainwindow.hpp"
@@ -43,6 +44,7 @@ const Knob kKnobs[] = {
     {"max_step", "Max throttle rise (max_step)", "per tick", 0.01, 0.1, 2, &ShadowSettings::maxStep},
     {"duty_gain", "ESC duty gain (duty_gain)", "", 0.1, 2.0, 3, &ShadowSettings::dutyGain},
     {"r_source", "Supply resistance (r_source)", "ohm", 0.0, 1.0, 3, &ShadowSettings::rSource},
+    {"ceiling", "Throttle ceiling", "", 0.05, 1.0, 2, &ShadowSettings::ceiling},  // real benches only
 };
 }  // namespace
 
@@ -95,11 +97,19 @@ void HardwareController::updateUi()
     w.hostEdit()->setEnabled(!connected() && tcpChosen);
     w.portSpin()->setEnabled(!connected() && tcpChosen);
     // a status the bridge latched is shown as the number it is (the bits are not interpreted yet)
-    const int status = real_ ? real_->lastStatus() : 0;
-    w.setBenchStatus(!connected()    ? "Bench: not connected"
-                     : status != 0   ? QString("Bench: %1, status 0x%2").arg(real_->shortName(), QString::number(status, 16).rightJustified(2, '0').toUpper())
-                     : running_      ? "Bench: " + benchName() + ", shadow run active"
-                                     : "Bench: " + benchName() + ", connected");
+    const unsigned status = real_ ? static_cast<unsigned>(real_->lastStatus()) : 0;
+    QString text;
+    if (!connected()) {
+        text = "Bench: not connected";
+    } else if (status != 0) {  // the hex value, then the names: as many as fit, else the first and "+N more"
+        const QString head = QString("Bench: %1, status %2: ").arg(real_->shortName(), statusHex(status));
+        const QFontMetrics fm(QApplication::font());
+        const int room = 400 - fm.horizontalAdvance(head);  // the status bar label stays about this wide
+        text = head + MainWindow::warningsText(statusNames(status), fm, room);
+    } else {
+        text = running_ ? "Bench: " + benchName() + ", shadow run active" : "Bench: " + benchName() + ", connected";
+    }
+    w.setBenchStatus(text);
     emit linkChanged();
 }
 
@@ -149,9 +159,30 @@ bool HardwareController::adopt(std::unique_ptr<RealBench> bench)
     bench_ = std::move(bench);
     haveLast_ = false;
     studio_.log(DiagnosticViewer::Info, "Bench connected: " + benchName());
+    // After the handshake: duty 0 until the bridge is armed. A bridge that does not arm (a latched trip, a missing sensor) stays
+    // connected, so that the monitor and the status bar show why; a shadow run tries to arm again and refuses to start.
+    QString why;
+    unsigned st = 0;
+    try {
+        const std::atomic<bool> never{false};
+        if (!armBench(*bench_, settings_, never, &why, &st)) studio_.log(DiagnosticViewer::Warning, why);
+        else studio_.log(DiagnosticViewer::Info, "Bench armed (status 0)");
+    } catch (const std::exception& e) {
+        studio_.log(DiagnosticViewer::Error, QString("Arming the bench: ") + e.what());
+        closeLink("the bench stopped answering");
+        updateUi();
+        return false;
+    }
     monitor_.start();
     updateUi();
     return true;
+}
+
+void HardwareController::setTestHooks(std::function<void(int)> armSleepMs, std::function<void(int)> paceSleepMs, bool keepAlive)
+{
+    settings_.armSleepMs = std::move(armSleepMs);
+    settings_.paceSleepMs = std::move(paceSleepMs);
+    settings_.keepAlive = keepAlive;
 }
 
 void HardwareController::refreshPorts()
@@ -205,6 +236,10 @@ QString HardwareController::selectBenchSpec(const QString& spec)
 void HardwareController::showMonitor()
 {
     if (studio_.currentNode() != "bench") return;
+    if (haveLast_ ? static_cast<unsigned>(last_.status) != shownStatus_ : shownStatus_ != 0) {
+        studio_.showNode("bench");  // the rows of the decoded status change
+        return;
+    }
     for (const Param& q : params())
         if (q.key.startsWith("live|")) studio_.window().inspector()->setValue(q.key, q.value, q.hasValue);
 }
@@ -315,11 +350,12 @@ void HardwareController::onFinished(const ShadowOutcome& o, const QString& name,
         thread_.reset();
     }
     running_ = false;
-    if (!o.error.isEmpty())
-        studio_.log(DiagnosticViewer::Error, "Shadow run: " + o.reason + ". Throttle 0 was commanded where the link allowed it.");
-    else {
+    if (!o.error.isEmpty()) {
+        studio_.log(DiagnosticViewer::Error, "Shadow run: " + o.reason + (o.benchStatus ? QString() : QString(". Throttle 0 was commanded where the link allowed it.")));
+    } else {
         if (!o.t.isEmpty()) studio_.showStudy(shadowStudy(o, name, virtualBench));
         studio_.log(o.reason == "done" ? DiagnosticViewer::Info : DiagnosticViewer::Warning, "Shadow run ended: " + o.reason);
+        if (!o.hint.isEmpty()) studio_.log(DiagnosticViewer::Warning, o.hint);
     }
     if (real_ && !real_->connected()) closeLink("the link was lost");
     updateUi();
@@ -379,6 +415,17 @@ QVector<Param> HardwareController::params() const
         p.min = -1e9;
         p.max = 1e9;
         p.decimals = m.decimals;
+        p.readOnly = true;
+        out.push_back(p);
+    }
+    // one row per bit of the status word, named (the value column is too narrow for the whole text)
+    shownStatus_ = haveLast_ ? static_cast<unsigned>(last_.status) : 0;
+    for (const QString& name : statusNames(shownStatus_)) {
+        Param p;
+        p.key = "live|bench_bit_" + name;
+        p.label = name;
+        p.group = "Bench status";
+        p.text = "set";
         p.readOnly = true;
         out.push_back(p);
     }

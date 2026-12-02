@@ -121,6 +121,7 @@ void runSerialTests(Studio& st)
 {
     MainWindow& w = st.window();
     HardwareController* hw = st.hardware();
+    hw->setTestHooks([](int) {}, {}, true);  // arming waits cost no wall time here: the fake bridge answers at once
 
     // 1 and 7: the toolstrip and the --bench option
     const bool entries = w.benchCombo()->count() == 3 && w.benchCombo()->itemText(2) == "Serial bench";
@@ -209,10 +210,11 @@ void runSerialTests(Studio& st)
         Rig r;
         FakeBridge* fake = r.fake;
         r.bench->connect();
-        hw->adopt(std::move(r.bench));
+        hw->adopt(std::move(r.bench));  // arms: duty 0 frames
+        const int base = fake->requests;
         w.selectNode("bench");
         for (int i = 0; i < 5; ++i) hw->pollMonitor();
-        bool onlyZero = fake->requests == 1 + 5;
+        bool onlyZero = fake->requests == base + 5;
         for (double d : fake->duties) onlyZero = onlyZero && d == 0.0;
         bool rows = false;
         for (const Param& p : hw->params()) rows = rows || (p.key == "live|bench_u_bus" && p.hasValue && p.value > 1.0);
@@ -229,6 +231,7 @@ void runSerialTests(Studio& st)
         FakeBridge* fake = r.fake;
         r.bench->connect();
         hw->adopt(std::move(r.bench));
+        const int base = fake->requests;
         bool shown = false, cancelDefault = false;
         QTimer::singleShot(300, [&] {
             auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
@@ -238,7 +241,7 @@ void runSerialTests(Studio& st)
             box->button(QMessageBox::Cancel)->click();
         });
         const bool started = hw->startShadow();
-        check(!started && shown && cancelDefault && !hw->running() && fake->requests == 1,
+        check(!started && shown && cancelDefault && !hw->running() && fake->requests == base,
               "first shadow run on a serial bench: the safety checklist is asked, Cancel is the default and sends nothing",
               QString("%1 requests").arg(fake->requests));
         hw->disconnectBench();

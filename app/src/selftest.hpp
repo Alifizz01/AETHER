@@ -16,4 +16,5 @@ int failures();
 
 void runStudyTests(Studio& st);  // selftest_studies.cpp: every study, the chain sweep against the README, the mission
 void runSerialTests(Studio& st); // selftest_serial.cpp: the serial bench over a fake bridge, the monitor, --bench
+void runBridgeTests(Studio& st); // selftest_bridge.cpp: the firmware's own bridge logic in process behind the serial bench
 void runBenchTests(Studio& st);  // selftest_bench.cpp: TCP loopback, safety, shadow run, Stop

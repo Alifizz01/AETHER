@@ -43,6 +43,7 @@ add_executable(aether_studio WIN32
     src/selftest_studies.cpp
     src/selftest_bench.cpp
     src/selftest_serial.cpp
+    src/selftest_bridge.cpp
     src/study.hpp
     src/studytab.cpp
     src/studies.cpp
@@ -51,6 +52,7 @@ add_executable(aether_studio WIN32
     src/campaign.cpp
     src/analysiscontroller.cpp
     src/benchchannel.cpp
+    src/benchstatus.cpp
     src/benchlink.cpp
     src/serialbench.cpp
     src/benchserver.cpp
@@ -61,6 +63,11 @@ add_executable(aether_studio WIN32
 
 target_link_libraries(aether_studio PRIVATE aether_sim aether_analysis aether_hardware
     Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Network Qt6::SerialPort)
+# The self-test runs the firmware's own bridge logic (core of firmware/bench_bridge) on the PC.
+if(TARGET aether_bridge_core)
+    target_link_libraries(aether_studio PRIVATE aether_bridge_core)
+    target_compile_definitions(aether_studio PRIVATE AETHER_HAVE_BRIDGE_CORE=1)
+endif()
 target_compile_definitions(aether_studio PRIVATE
     AETHER_STUDIO_VERSION="${CMAKE_PROJECT_VERSION}"
     AETHER_MISSIONS_DIR="${AETHER_MISSIONS_PATH}")

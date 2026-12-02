@@ -416,6 +416,7 @@ int runSelfTest()
     runStudyTests(st);
     runBenchTests(st);
     runSerialTests(st);
+    runBridgeTests(st);
     const int failures = selftest::failures();
     std::printf("%s: %d failed check(s)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;

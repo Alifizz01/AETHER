@@ -6,6 +6,7 @@
 #include <QObject>
 #include <QTimer>
 #include <atomic>
+#include <functional>
 #include <memory>
 
 class QThread;
@@ -45,6 +46,10 @@ public:
     // Bench monitor: one poll with duty 0 (about 5 times per second while a real bench is connected and no run
     // is active). Never sends another duty than 0. A bench that stops answering closes the link.
     void pollMonitor();
+    // Test hooks of the self-test (a simulated bridge with a simulated clock): waits of the arming loop and of the paced run,
+    // and the keep-alive switch. The program never calls this.
+    void setTestHooks(std::function<void(int)> armSleepMs, std::function<void(int)> paceSleepMs, bool keepAlive);
+    QString lastBenchStatusText() const { return statusText_; }
     // Stops a running shadow run first, commands throttle 0 while the link is up, then closes it.
     void disconnectBench();
     // Needs a connected bench. A TCP bench asks for the safety confirmation first (once per session).
@@ -80,6 +85,8 @@ private:
     RealBench* real_ = nullptr;  // bench_ when it is a TCP or serial bench
     TcpBench* tcp_ = nullptr;    // bench_ when it is a TCP bench
     QTimer monitor_;
+    QString statusText_;     // decoded status of the last answer, "" when 0
+    mutable unsigned shownStatus_ = 0;  // the status the Bench node was built with
     aether::Telemetry last_;
     bool haveLast_ = false;
     ShadowSettings settings_;
