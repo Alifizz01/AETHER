@@ -12,7 +12,7 @@ data/raw/
 # outputs
 reports/
 figures/
-aether/results/
+archive/python/aether/results/
 
 # editor
 .vscode/
@@ -24,3 +24,7 @@ dist/
 
 # local only, not part of the framework
 CLAUDE.md
+STATE.md
+
+# local code graph (graphify)
+graphify-out/
