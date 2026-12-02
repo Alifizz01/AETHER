@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(aether VERSION 0.2.0 LANGUAGES CXX)
+project(aether VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +18,9 @@ option(AETHER_BUILD_APP "Build AETHER Studio (needs Qt 6)" ON)
 option(AETHER_BUILD_TESTS "Build the C++ tests" ON)
 
 add_subdirectory(model)
+# The bench bridge firmware core (plain C99, no dependencies), built for the PC: always, so that the tests and
+# the Qt app can link aether_bridge_core. The STM32 firmware itself is built by firmware/bench_bridge/build.ps1.
+add_subdirectory(firmware/bench_bridge)
 foreach(layer sim hardware analysis app)
   string(TOUPPER ${layer} LAYER)
   if(AETHER_BUILD_${LAYER} AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${layer}/CMakeLists.txt")

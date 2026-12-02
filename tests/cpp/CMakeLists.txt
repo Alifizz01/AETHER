@@ -21,3 +21,14 @@ aether_golden_test(model)
 aether_golden_test(sim)
 aether_golden_test(hardware)
 aether_golden_test(analysis)
+
+# The bench bridge core (firmware/bench_bridge/core, plain C) against the C++ protocol library, plus
+# the supervisor scenarios and a randomized invariant test. No golden file: the checks are in the test.
+if(TARGET aether_bridge_core AND TARGET aether_hardware AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_bridge.cpp")
+  add_executable(test_bridge test_bridge.cpp)
+  target_link_libraries(test_bridge PRIVATE aether_bridge_core aether_hardware)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_bridge PRIVATE -Wall -Wextra)
+  endif()
+  add_test(NAME bridge_core COMMAND test_bridge)
+endif()
