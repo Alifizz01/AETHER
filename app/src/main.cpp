@@ -1,5 +1,6 @@
 // AETHER Studio: the Qt 6 desktop program on top of the model and sim layers.
 #include "benchserver.hpp"
+#include "hardwarecontroller.hpp"
 #include "blockcanvas.hpp"
 #include "mainwindow.hpp"
 #include "paths.hpp"
@@ -99,6 +100,7 @@ int main(int argc, char** argv)
     cli.addOption({"tab", "Toolstrip tab to show.", "name"});
     cli.addOption({"centre", "Centre tab to show: Model, Forces, Power Curve, Flight Path or an open study tab, for example Mission.", "name"});
     cli.addOption({"study", "Open a study tab: operating-point, chain-sweep, motor-map, inverter-map, capacity, load-types, mission, bench-campaign or shadow-run (virtual bench).", "name"});
+    cli.addOption({"bench", "Bench to preselect in the HARDWARE tab, no connect: serial:<port>[:<baud>] or tcp:<host>:<port>.", "spec"});
     cli.addOption({"bottom", "Bottom dock tab in front: Scopes or Diagnostics.", "tab"});
     cli.addOption({"bench-server", "Run no window, serve a virtual bench on 127.0.0.1:<port> until killed.", "port"});
     cli.addOption({"wire", "Wire mode of --bench-server: ascii (default) or json.", "mode"});
@@ -154,6 +156,10 @@ int main(int argc, char** argv)
     if (cli.isSet("select")) {
         studio.window().selectNode(cli.value("select"));
         if (studio.currentNode() != cli.value("select")) return fail("unknown node " + cli.value("select"));
+    }
+    if (cli.isSet("bench")) {
+        const QString err = studio.hardware()->selectBenchSpec(cli.value("bench"));
+        if (!err.isEmpty()) return fail(err);
     }
     if (cli.isSet("study") && !studio.openStudy(cli.value("study"))) return fail("cannot open study " + cli.value("study") + ", see the Diagnostic Viewer");
     if (cli.isSet("tab") && !win.toolstrip()->setCurrentTab(cli.value("tab"))) return fail("unknown toolstrip tab " + cli.value("tab"));

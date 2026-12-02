@@ -15,7 +15,8 @@ public:
     explicit ToolstripPage(QWidget* parent = nullptr);
     void beginSection(const QString& caption);
     void addButton(QAction* action);  // large button: 24 px icon above the text
-    void addForm(const QVector<QPair<QString, QWidget*>>& rows);  // small labelled controls, stacked
+    // small labelled controls, stacked. Returns the form, so that a whole form (labels too) can be hidden.
+    QWidget* addForm(const QVector<QPair<QString, QWidget*>>& rows);
 
 private:
     QHBoxLayout* pageLayout_;

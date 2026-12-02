@@ -15,4 +15,5 @@ int failures();
 }  // namespace selftest
 
 void runStudyTests(Studio& st);  // selftest_studies.cpp: every study, the chain sweep against the README, the mission
+void runSerialTests(Studio& st); // selftest_serial.cpp: the serial bench over a fake bridge, the monitor, --bench
 void runBenchTests(Studio& st);  // selftest_bench.cpp: TCP loopback, safety, shadow run, Stop

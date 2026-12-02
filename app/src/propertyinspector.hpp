@@ -13,6 +13,7 @@ struct Param {
     double value = 0, min = 0, max = 0;
     int decimals = 2;
     bool readOnly = false;
+    bool hex = false;      // shown as a hexadecimal number, "0x04" (a status word)
     bool hasValue = true;  // false: no result yet, the cell shows "--"
 };
 

@@ -11,6 +11,7 @@ class QComboBox;
 class QDockWidget;
 class QLineEdit;
 class QLabel;
+class QPushButton;
 class QSpinBox;
 class QTabWidget;
 class QTreeWidget;
@@ -51,7 +52,14 @@ public:
     QLineEdit* hostEdit() const { return host_; }
     QSpinBox* portSpin() const { return port_; }
     QComboBox* wireCombo() const { return wire_; }
+    // serial bench: port (item data = port name), baud, Refresh; the two forms are shown by the bench choice
+    QComboBox* serialPortCombo() const { return serialPort_; }
+    QComboBox* baudCombo() const { return baud_; }
+    QPushButton* serialRefreshButton() const { return refresh_; }
+    QWidget* tcpForm() const { return tcpForm_; }
+    QWidget* serialForm() const { return serialForm_; }
     void setBenchStatus(const QString& text);  // status bar, right
+    QString benchStatusText() const;
     void shrinkBottomDocks();                  // gives the centre the height a study tab needs
     // Brings one bottom dock tab to the front, "Scopes" or "Diagnostics" (any case), and shows the dock if it was hidden.
     // False for another name.
@@ -114,6 +122,9 @@ private:
     bool scopesHiddenByStudy_ = false;  // false when the user had closed the Scopes dock by hand
     QDockWidget *browserDock_ = nullptr, *inspectorDock_ = nullptr, *scopesDock_ = nullptr, *diagDock_ = nullptr;
     QComboBox *vehicle_ = nullptr, *speed_ = nullptr, *bench_ = nullptr, *wire_ = nullptr;
+    QComboBox *serialPort_ = nullptr, *baud_ = nullptr;
+    QPushButton* refresh_ = nullptr;
+    QWidget *tcpForm_ = nullptr, *serialForm_ = nullptr;
     QLineEdit* host_ = nullptr;
     QSpinBox* port_ = nullptr;
     QSpinBox* rotors_ = nullptr;

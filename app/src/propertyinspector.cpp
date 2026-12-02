@@ -14,11 +14,12 @@
 #include <algorithm>
 
 namespace {
-enum Role { KeyRole = Qt::UserRole, MinRole, MaxRole, DecimalsRole, UnitRole, HasValueRole };
+enum Role { KeyRole = Qt::UserRole, MinRole, MaxRole, DecimalsRole, UnitRole, HasValueRole, HexRole };
 
 QString formatValue(const QModelIndex& i)
 {
     if (i.data(HasValueRole).isValid() && !i.data(HasValueRole).toBool()) return "--";
+    if (i.data(HexRole).toBool()) return QString("0x%1").arg(static_cast<int>(i.data(Qt::EditRole).toDouble()), 2, 16, QChar('0')).toUpper().replace("0X", "0x");
     const QString unit = i.data(UnitRole).toString();
     return QLocale::c().toString(i.data(Qt::EditRole).toDouble(), 'f', i.data(DecimalsRole).toInt())
            + (unit.isEmpty() ? QString() : " " + unit);
@@ -148,6 +149,7 @@ void PropertyInspector::setObject(const QString& title, const QVector<Param>& pa
         it->setData(1, DecimalsRole, p.decimals);
         it->setData(1, UnitRole, p.unit);
         it->setData(1, HasValueRole, p.hasValue);
+        it->setData(1, HexRole, p.hex);
         Qt::ItemFlags fl = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
         if (p.readOnly)
             it->setForeground(1, theme::mutedText);
@@ -172,8 +174,8 @@ void PropertyInspector::fitColumns(const QVector<Param>& params)
         label = std::max(label, fm.horizontalAdvance(p.label));
         const QString unit = p.unit.isEmpty() ? QString() : " " + p.unit;
         auto text = [&](double v) { return QLocale::c().toString(v, 'f', p.decimals) + unit; };
-        value = std::max({value, fm.horizontalAdvance(text(p.value)), fm.horizontalAdvance(text(p.min)),
-                          fm.horizontalAdvance(text(p.readOnly ? -99999.0 : p.max))});
+        value = std::max({value, fm.horizontalAdvance(text(p.value)), fm.horizontalAdvance(text(p.readOnly ? -99999.0 : p.min)),
+                          fm.horizontalAdvance(text(p.readOnly ? 99999.0 : p.max))});
     }
     if (params.isEmpty()) return;
     valueNeeded_ = value + kPad;

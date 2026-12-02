@@ -10,6 +10,9 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDockWidget>
+#include <QAbstractItemView>
+#include <QHBoxLayout>
+#include <QPushButton>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -291,7 +294,7 @@ void MainWindow::buildToolstrip()
     p->addButton(a.signalValues);
 
     bench_ = new QComboBox;
-    bench_->addItems({"Virtual bench", "TCP bench"});
+    bench_->addItems({"Virtual bench", "TCP bench", "Serial bench"});
     bench_->setFixedWidth(112);
     wire_ = new QComboBox;
     wire_->addItems({"ASCII", "JSON"});
@@ -306,8 +309,25 @@ void MainWindow::buildToolstrip()
 
     p = toolstrip_->addTab("Hardware");
     p->beginSection("Bench");
+    serialPort_ = new QComboBox;
+    serialPort_->setFixedWidth(250);
+    serialPort_->view()->setMinimumWidth(340);  // the open list shows the whole description
+    serialPort_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    refresh_ = new QPushButton("Refresh");
+    refresh_->setFixedSize(56, 22);
+    baud_ = new QComboBox;
+    for (int b : {115200, 57600, 230400}) baud_->addItem(QString::number(b), b);
+    baud_->setFixedWidth(112);
+    auto* portRow = new QWidget;
+    auto* portLay = new QHBoxLayout(portRow);
+    portLay->setContentsMargins(0, 0, 0, 0);
+    portLay->setSpacing(4);
+    portLay->addWidget(serialPort_);
+    portLay->addWidget(refresh_);
     p->addForm({{"Bench", bench_}, {"Wire", wire_}});
-    p->addForm({{"Host", host_}, {"Port", port_}});
+    tcpForm_ = p->addForm({{"Host", host_}, {"Port", port_}});
+    serialForm_ = p->addForm({{"Port", portRow}, {"Baud", baud_}});
+    serialForm_->hide();
     p->addButton(a.connectHw);
     p->addButton(a.disconnectHw);
     p->beginSection("Run");
@@ -472,6 +492,8 @@ void MainWindow::setTelemetry(double seconds, double soc, double enduranceSecond
 }
 
 void MainWindow::setBenchStatus(const QString& text) { benchLabel_->setText(text); }
+
+QString MainWindow::benchStatusText() const { return benchLabel_->text(); }
 
 // The live scopes need about 340 px, a study tab needs the height: only the Diagnostic Viewer stays (the Scopes button brings the other back).
 void MainWindow::shrinkBottomDocks()

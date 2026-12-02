@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 6.2 REQUIRED COMPONENTS Core Gui Widgets Svg Network)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Core Gui Widgets Svg Network SerialPort)
 
 # Windows: the .rc file puts app_icon.ico into the exe (Explorer, taskbar).
 set(AETHER_WIN_RC "")
@@ -42,6 +42,7 @@ add_executable(aether_studio WIN32
     src/selftest.cpp
     src/selftest_studies.cpp
     src/selftest_bench.cpp
+    src/selftest_serial.cpp
     src/study.hpp
     src/studytab.cpp
     src/studies.cpp
@@ -49,7 +50,9 @@ add_executable(aether_studio WIN32
     src/missionstudy.cpp
     src/campaign.cpp
     src/analysiscontroller.cpp
+    src/benchchannel.cpp
     src/benchlink.cpp
+    src/serialbench.cpp
     src/benchserver.cpp
     src/shadowrun.cpp
     src/hardwarecontroller.cpp
@@ -57,7 +60,7 @@ add_executable(aether_studio WIN32
     ${AETHER_WIN_RC})
 
 target_link_libraries(aether_studio PRIVATE aether_sim aether_analysis aether_hardware
-    Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Network)
+    Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Network Qt6::SerialPort)
 target_compile_definitions(aether_studio PRIVATE
     AETHER_STUDIO_VERSION="${CMAKE_PROJECT_VERSION}"
     AETHER_MISSIONS_DIR="${AETHER_MISSIONS_PATH}")

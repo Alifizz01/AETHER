@@ -1,14 +1,17 @@
 #pragma once
+#include "benchchannel.hpp"
 #include "propertyinspector.hpp"
 #include "shadowrun.hpp"
 
 #include <QObject>
+#include <QTimer>
 #include <atomic>
 #include <memory>
 
 class QThread;
 class Studio;
 class TcpBench;
+class SerialBench;
 namespace aether {
 struct BenchInterface;
 }
@@ -28,10 +31,20 @@ public:
     bool running() const { return running_; }
     aether::BenchInterface* bench() const { return bench_.get(); }
     TcpBench* tcp() const { return tcp_; }
+    RealBench* real() const { return real_; }  // the TCP or serial bench, nullptr for the virtual one
     const ShadowSettings& settings() const { return settings_; }
 
-    // Connect to what the toolstrip says (virtual bench, or the TCP host, port and wire mode).
+    // Connect to what the toolstrip says: the virtual bench, the TCP host, port and wire mode, or the serial port and baud.
     bool connectBench();
+    // Takes a bench that is already connected (the self-test hands in a serial bench over a fake bridge).
+    bool adopt(std::unique_ptr<RealBench> bench);
+    // `--bench serial:<port>[:<baud>]` or `tcp:<host>:<port>`: selects it in the toolstrip, no connect. Returns an
+    // error text, empty when it worked.
+    QString selectBenchSpec(const QString& spec);
+    void refreshPorts();  // the serial port combo from the ports found now
+    // Bench monitor: one poll with duty 0 (about 5 times per second while a real bench is connected and no run
+    // is active). Never sends another duty than 0. A bench that stops answering closes the link.
+    void pollMonitor();
     // Stops a running shadow run first, commands throttle 0 while the link is up, then closes it.
     void disconnectBench();
     // Needs a connected bench. A TCP bench asks for the safety confirmation first (once per session).
@@ -55,6 +68,7 @@ signals:
 
 private:
     void updateUi();
+    void showMonitor();
     void onFinished(const ShadowOutcome& o, const QString& benchName, bool virtualBench);
     void stopAndJoin();
     bool confirmSafety();
@@ -63,7 +77,11 @@ private:
 
     Studio& studio_;
     std::unique_ptr<aether::BenchInterface> bench_;
-    TcpBench* tcp_ = nullptr;  // bench_ when it is a TCP bench
+    RealBench* real_ = nullptr;  // bench_ when it is a TCP or serial bench
+    TcpBench* tcp_ = nullptr;    // bench_ when it is a TCP bench
+    QTimer monitor_;
+    aether::Telemetry last_;
+    bool haveLast_ = false;
     ShadowSettings settings_;
     std::unique_ptr<QThread> thread_;
     std::atomic<bool> stop_{false};

@@ -1,6 +1,7 @@
-#include "hardwarecontroller.hpp"
+﻿#include "hardwarecontroller.hpp"
 
 #include "benchlink.hpp"
+#include "serialbench.hpp"
 #include "diagnosticviewer.hpp"
 #include "mainwindow.hpp"
 #include "studio.hpp"
@@ -54,19 +55,37 @@ HardwareController::HardwareController(Studio& studio) : QObject(&studio), studi
     connect(a.disconnectHw, &QAction::triggered, this, [this] { disconnectBench(); });
     connect(a.shadowRun, &QAction::triggered, this, [this] { startShadow(); });
     connect(a.stopShadow, &QAction::triggered, this, [this] { stopShadow(); });
-    connect(studio.window().benchCombo(), &QComboBox::currentIndexChanged, this, [this] { updateUi(); });
+    connect(studio.window().benchCombo(), &QComboBox::currentIndexChanged, this, [this] {
+        if (studio_.window().benchCombo()->currentIndex() == 2 && !connected()) refreshPorts();
+        updateUi();
+    });
+    connect(studio.window().serialRefreshButton(), &QPushButton::clicked, this, [this] { refreshPorts(); });
+    monitor_.setInterval(200);
+    connect(&monitor_, &QTimer::timeout, this, [this] { pollMonitor(); });
+    refreshPorts();
     updateUi();
 }
 
-HardwareController::~HardwareController() { stopAndJoin(); }
+// Whatever happens to the window, a bench that is still connected gets throttle 0 before the link goes.
+HardwareController::~HardwareController()
+{
+    stopAndJoin();
+    if (bench_) closeLink("the program closed");
+}
 
-QString HardwareController::benchName() const { return tcp_ ? "TCP bench " + tcp_->describe() : "virtual bench (in process)"; }
+QString HardwareController::benchName() const { return real_ ? real_->kind() + " " + real_->describe() : "virtual bench (in process)"; }
 
 void HardwareController::updateUi()
 {
     MainWindow& w = studio_.window();
     const MainWindow::Actions& a = w.actions();
-    const bool tcpChosen = w.benchCombo()->currentIndex() == 1;
+    const bool tcpChosen = w.benchCombo()->currentIndex() == 1, serialChosen = w.benchCombo()->currentIndex() == 2;
+    w.tcpForm()->setVisible(!serialChosen);  // the serial bench has no host, port or wire mode (ASCII only)
+    w.serialForm()->setVisible(serialChosen);
+    w.serialPortCombo()->setEnabled(!connected() && serialChosen);
+    w.baudCombo()->setEnabled(!connected() && serialChosen);
+    w.serialRefreshButton()->setEnabled(!connected() && serialChosen);
+    if (serialChosen) w.wireCombo()->setCurrentIndex(0);
     a.connectHw->setEnabled(!connected());
     a.disconnectHw->setEnabled(connected());
     a.shadowRun->setEnabled(connected() && !running_);
@@ -75,7 +94,12 @@ void HardwareController::updateUi()
     w.wireCombo()->setEnabled(!connected() && tcpChosen);
     w.hostEdit()->setEnabled(!connected() && tcpChosen);
     w.portSpin()->setEnabled(!connected() && tcpChosen);
-    w.setBenchStatus(!connected() ? "Bench: not connected" : running_ ? "Bench: " + benchName() + ", shadow run active" : "Bench: " + benchName() + ", connected");
+    // a status the bridge latched is shown as the number it is (the bits are not interpreted yet)
+    const int status = real_ ? real_->lastStatus() : 0;
+    w.setBenchStatus(!connected()    ? "Bench: not connected"
+                     : status != 0   ? QString("Bench: %1, status 0x%2").arg(real_->shortName(), QString::number(status, 16).rightJustified(2, '0').toUpper())
+                     : running_      ? "Bench: " + benchName() + ", shadow run active"
+                                     : "Bench: " + benchName() + ", connected");
     emit linkChanged();
 }
 
@@ -89,14 +113,22 @@ bool HardwareController::connectBench()
             const auto mode = w.wireCombo()->currentIndex() == 0 ? aether::WireMode::Ascii : aether::WireMode::Json;
             auto t = std::make_unique<TcpBench>(w.hostEdit()->text().trimmed(), static_cast<quint16>(w.portSpin()->value()), mode);
             t->connect();
-            tcp_ = t.get();
-            bench_ = std::move(t);
-        } else {
-            auto v = std::make_unique<aether::VirtualBench>();
-            v->connect();
-            tcp_ = nullptr;
-            bench_ = std::move(v);
+            QApplication::restoreOverrideCursor();
+            return adopt(std::move(t));
         }
+        if (w.benchCombo()->currentIndex() == 2) {
+            const QString port = w.serialPortCombo()->currentData().toString();
+            if (port.isEmpty()) throw ConnectionError("No serial port chosen. Plug in the adapter and press Refresh.");
+            auto s = std::make_unique<SerialBench>(port, w.baudCombo()->currentData().toInt());
+            s->connect();  // opens the port and waits for the bridge to answer a duty 0 command
+            QApplication::restoreOverrideCursor();
+            return adopt(std::move(s));
+        }
+        auto v = std::make_unique<aether::VirtualBench>();
+        v->connect();
+        real_ = nullptr;
+        tcp_ = nullptr;
+        bench_ = std::move(v);
     } catch (const std::exception& e) {
         QApplication::restoreOverrideCursor();
         studio_.log(DiagnosticViewer::Error, QString::fromUtf8(e.what()));
@@ -109,6 +141,91 @@ bool HardwareController::connectBench()
     return true;
 }
 
+bool HardwareController::adopt(std::unique_ptr<RealBench> bench)
+{
+    if (connected() || !bench) return false;
+    real_ = bench.get();
+    tcp_ = dynamic_cast<TcpBench*>(real_);
+    bench_ = std::move(bench);
+    haveLast_ = false;
+    studio_.log(DiagnosticViewer::Info, "Bench connected: " + benchName());
+    monitor_.start();
+    updateUi();
+    return true;
+}
+
+void HardwareController::refreshPorts()
+{
+    QComboBox* c = studio_.window().serialPortCombo();
+    const QString wanted = c->currentData().toString();
+    c->clear();
+    bool found = false;
+    for (const auto& p : serialPortList()) {
+        c->addItem(p.second, p.first);
+        found = found || p.first == wanted;
+    }
+    if (!wanted.isEmpty() && !found) c->addItem(wanted + " (not found)", wanted);  // a port asked for by name stays visible
+    const int at = c->findData(wanted);
+    if (at >= 0) c->setCurrentIndex(at);
+}
+
+QString HardwareController::selectBenchSpec(const QString& spec)
+{
+    MainWindow& w = studio_.window();
+    const QStringList parts = spec.split(':');
+    if (parts.value(0).toLower() == "serial" && parts.size() >= 2 && parts.size() <= 3 && !parts[1].isEmpty()) {
+        bool ok = true;
+        const int baud = parts.size() == 3 ? parts[2].toInt(&ok) : 115200;
+        if (!ok || baud <= 0) return "bad baud rate in --bench " + spec;
+        w.benchCombo()->setCurrentIndex(2);
+        QComboBox* c = w.serialPortCombo();
+        int at = c->findData(parts[1]);
+        if (at < 0) {
+            c->addItem(parts[1] + " (not found)", parts[1]);
+            at = c->count() - 1;
+        }
+        c->setCurrentIndex(at);
+        QComboBox* b = w.baudCombo();
+        if (b->findData(baud) < 0) b->addItem(QString::number(baud), baud);
+        b->setCurrentIndex(b->findData(baud));
+        return {};
+    }
+    if (parts.value(0).toLower() == "tcp" && parts.size() == 3 && !parts[1].isEmpty()) {
+        bool ok = false;
+        const int port = parts[2].toInt(&ok);
+        if (!ok || port < 1 || port > 65535) return "bad port in --bench " + spec;
+        w.benchCombo()->setCurrentIndex(1);
+        w.hostEdit()->setText(parts[1]);
+        w.portSpin()->setValue(port);
+        return {};
+    }
+    return "--bench must be serial:<port>[:<baud>] or tcp:<host>:<port>";
+}
+
+void HardwareController::showMonitor()
+{
+    if (studio_.currentNode() != "bench") return;
+    for (const Param& q : params())
+        if (q.key.startsWith("live|")) studio_.window().inspector()->setValue(q.key, q.value, q.hasValue);
+}
+
+void HardwareController::pollMonitor()
+{
+    if (!real_ || running_) return;  // the worker thread owns the link during a run
+    try {
+        real_->command_duty(0.0, settings_.uBus);  // the monitor never asks for anything but duty 0
+        last_ = real_->read_telemetry();
+        haveLast_ = true;
+    } catch (const std::exception& e) {
+        studio_.log(DiagnosticViewer::Error, QString("Bench monitor: ") + e.what());
+        closeLink("the bench stopped answering");
+        updateUi();
+        return;
+    }
+    showMonitor();
+    updateUi();
+}
+
 void HardwareController::closeLink(const QString& why)
 {
     if (bench_) {
@@ -116,11 +233,15 @@ void HardwareController::closeLink(const QString& why)
             bench_->command_duty(0.0, settings_.uBus);  // throttle 0 while the link is still up
         } catch (const std::exception&) {
         }
-        bench_->disconnect();  // the TCP bench commands 0 once more, the virtual bench parks
+        bench_->disconnect();  // the real benches command 0 once more, the virtual bench parks
     }
     studio_.log(DiagnosticViewer::Info, "Bench disconnected: " + why);
+    monitor_.stop();
+    haveLast_ = false;
     bench_.reset();
+    real_ = nullptr;
     tcp_ = nullptr;
+    showMonitor();
 }
 
 void HardwareController::disconnectBench()
@@ -134,9 +255,9 @@ void HardwareController::disconnectBench()
 bool HardwareController::confirmSafety()
 {
     if (safetyConfirmed_) return true;
-    const QString host = tcp_ ? tcp_->host() : QString();
+    const QString host = tcp_ ? tcp_->host() : QString();  // a serial bench never skips the dialog
     if (skipForLoopback_ && (host == "127.0.0.1" || host == "localhost")) return true;
-    QMessageBox box(QMessageBox::NoIcon, "Shadow Run on a TCP bench",
+    QMessageBox box(QMessageBox::NoIcon, "Shadow Run on a " + real_->kind(),
                     "The motor will spin. Confirm every point before the first run:", QMessageBox::NoButton, &studio_.window());
     box.setTextFormat(Qt::PlainText);
     box.setInformativeText(kChecklist);
@@ -144,7 +265,9 @@ bool HardwareController::confirmSafety()
     QPushButton* cancel = box.addButton(QMessageBox::Cancel);
     box.setDefaultButton(cancel);
     box.setEscapeButton(cancel);
+    monitor_.stop();  // nothing is sent while the owner reads the checklist
     box.exec();
+    if (connected()) monitor_.start();
     safetyConfirmed_ = box.clickedButton() != cancel && box.clickedButton() != nullptr;
     if (!safetyConfirmed_) studio_.log(DiagnosticViewer::Info, "Shadow run cancelled at the safety confirmation");
     return safetyConfirmed_;
@@ -153,19 +276,19 @@ bool HardwareController::confirmSafety()
 bool HardwareController::startShadow()
 {
     if (!connected() || running_) return false;
-    if (tcp_ && !confirmSafety()) return false;
+    if (real_ && !confirmSafety()) return false;
     stop_ = false;
     running_ = true;
     aether::BenchInterface* b = bench_.get();
-    TcpBench* tcp = tcp_;
+    RealBench* real = real_;
     const ShadowSettings s = settings_;
     const QString name = benchName();
-    thread_.reset(QThread::create([this, b, tcp, s, name] {
-        const ShadowOutcome o = runShadow(*b, s, tcp != nullptr, stop_);
-        if (tcp) tcp->moveTo(QCoreApplication::instance()->thread());  // the GUI thread gets the socket back
-        QMetaObject::invokeMethod(this, [this, o, name, tcp] { onFinished(o, name, tcp == nullptr); }, Qt::QueuedConnection);
+    thread_.reset(QThread::create([this, b, real, s, name] {
+        const ShadowOutcome o = runShadow(*b, s, real != nullptr, stop_);  // a real bench is paced in real time
+        if (real) real->moveTo(QCoreApplication::instance()->thread());  // the GUI thread gets the link back
+        QMetaObject::invokeMethod(this, [this, o, name, real] { onFinished(o, name, real == nullptr); }, Qt::QueuedConnection);
     }));
-    if (tcp) tcp->moveTo(thread_.get());
+    if (real) real->moveTo(thread_.get());
     thread_->start();
     studio_.log(DiagnosticViewer::Info, "Shadow run started on the " + name);
     updateUi();
@@ -198,7 +321,7 @@ void HardwareController::onFinished(const ShadowOutcome& o, const QString& name,
         if (!o.t.isEmpty()) studio_.showStudy(shadowStudy(o, name, virtualBench));
         studio_.log(o.reason == "done" ? DiagnosticViewer::Info : DiagnosticViewer::Warning, "Shadow run ended: " + o.reason);
     }
-    if (tcp_ && !tcp_->connected()) closeLink("the link was lost");
+    if (real_ && !real_->connected()) closeLink("the link was lost");
     updateUi();
     emit shadowFinished(o.stopped);
 }
@@ -230,6 +353,33 @@ QVector<Param> HardwareController::params() const
         p.min = k.lo;
         p.max = k.hi;
         p.decimals = k.decimals;
+        out.push_back(p);
+    }
+    // the bench monitor: what a real bench reports with duty 0 (sensors, no spinning)
+    struct Mon {
+        const char* key;
+        const char* label;
+        const char* unit;
+        double v;
+        int decimals;
+        bool hex;
+    };
+    const Mon mon[] = {{"u_bus", "Bus voltage", "V", last_.u_bus, 2, false},   {"i_dc", "Bus current", "A", last_.i_dc, 3, false},
+                       {"rpm", "Speed", "rpm", last_.rpm, 0, false},           {"temp_c", "Temperature", "degC", last_.temp_c, 1, false},
+                       {"status", "Status word", "", static_cast<double>(last_.status), 0, true}};
+    for (const Mon& m : mon) {
+        Param p;
+        p.key = QString("live|bench_") + m.key;
+        p.label = m.label;
+        p.unit = m.unit;
+        p.group = "Bench monitor (duty 0)";
+        p.value = haveLast_ ? m.v : 0;
+        p.hasValue = haveLast_;
+        p.hex = m.hex;
+        p.min = -1e9;
+        p.max = 1e9;
+        p.decimals = m.decimals;
+        p.readOnly = true;
         out.push_back(p);
     }
     return out;

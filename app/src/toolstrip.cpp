@@ -74,7 +74,7 @@ void ToolstripPage::addButton(QAction* action)
     content_->addWidget(b, 0, Qt::AlignTop);
 }
 
-void ToolstripPage::addForm(const QVector<QPair<QString, QWidget*>>& rows)
+QWidget* ToolstripPage::addForm(const QVector<QPair<QString, QWidget*>>& rows)
 {
     auto* w = new QWidget;
     auto* g = new QGridLayout(w);
@@ -88,6 +88,7 @@ void ToolstripPage::addForm(const QVector<QPair<QString, QWidget*>>& rows)
         ++r;
     }
     content_->addWidget(w, 0, Qt::AlignTop);
+    return w;
 }
 
 Toolstrip::Toolstrip(QWidget* parent) : QWidget(parent)

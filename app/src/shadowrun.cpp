@@ -10,12 +10,41 @@
 #include <exception>
 
 namespace {
+// shadow_run commands throttle 0 in its catch block, and when the link is gone that command throws too and replaces the
+// original exception. This forwarder keeps the first one, which is the one that says what happened.
+struct FirstError : aether::BenchInterface {
+    explicit FirstError(aether::BenchInterface& b) : inner(b) {}
+    aether::BenchInterface& inner;
+    QString first;
+    void connect() override { inner.connect(); }
+    void disconnect() override { inner.disconnect(); }
+    void command_duty(double d, double u) override
+    {
+        try {
+            inner.command_duty(d, u);
+        } catch (const std::exception& e) {
+            if (first.isEmpty()) first = QString::fromUtf8(e.what());
+            throw;
+        }
+    }
+    aether::Telemetry read_telemetry() override
+    {
+        try {
+            return inner.read_telemetry();
+        } catch (const std::exception& e) {
+            if (first.isEmpty()) first = QString::fromUtf8(e.what());
+            throw;
+        }
+    }
+};
+
 const char* unitOf(const std::string& signal) { return signal == "u_bus" ? "V" : signal == "i_dc" ? "A" : "rpm"; }
 }  // namespace
 
 ShadowOutcome runShadow(aether::BenchInterface& bench, const ShadowSettings& s, bool realTime, const std::atomic<bool>& stop)
 {
     ShadowOutcome out;
+    FirstError guarded(bench);
     auto zero = [&] {
         try {
             bench.command_duty(0.0, s.uBus);
@@ -43,7 +72,7 @@ ShadowOutcome runShadow(aether::BenchInterface& bench, const ShadowSettings& s, 
             while (clock.elapsed() < dt * 1000.0 && !stop) QThread::msleep(20);
         };
 
-        const aether::ShadowRun run = aether::shadow_run(bench, model->powertrain, aether::shadow_demo_profile(), o);
+        const aether::ShadowRun run = aether::shadow_run(guarded, model->powertrain, aether::shadow_demo_profile(), o);
         out.reason = QString::fromStdString(run.reason);
         out.stopped = run.stopped;
         out.stopT = static_cast<double>(run.rows.size()) * s.dt;  // the tick that did not run
@@ -76,7 +105,7 @@ ShadowOutcome runShadow(aether::BenchInterface& bench, const ShadowSettings& s, 
             out.grades.push_back(sg);
         }
     } catch (const std::exception& e) {
-        out.error = QString::fromUtf8(e.what());
+        out.error = guarded.first.isEmpty() ? QString::fromUtf8(e.what()) : guarded.first;
         out.reason = "ended by an error: " + out.error;
         zero();
     }
