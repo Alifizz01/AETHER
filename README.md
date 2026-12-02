@@ -209,9 +209,25 @@ logged side by side and graded per signal, so the result says **which** signal d
 whether it is a wrong parameter (bias) or noise (scatter). In the run above it flags the
 planted current offset as systematic.
 
-The bench is either the virtual one inside the program or a real rig behind a TCP bridge that
-speaks the ASCII or JSON wire protocol of `hardware/protocol`. The TCP path has been tested on
+The bench is either the virtual one inside the program or a real rig that speaks the wire
+protocol of `hardware/protocol`, over TCP or over a serial port. The TCP path has been tested on
 loopback only (`aether_studio --bench-server <port>` serves the virtual bench).
+
+### The real bench: in preparation, nothing has spun yet
+
+[`firmware/bench_bridge`](firmware/bench_bridge) is the firmware for an STM32F407 board that
+sits between the PC and the motor: it turns the throttle command into the pulse of a hobby ESC
+and measures bus voltage, DC current, shaft speed and motor temperature. Where it stands:
+
+| Part | State |
+|---|---|
+| Protocol and safety logic (arming, command timeout, ramp limits, latched trips, hard throttle limit) | plain C that runs on the chip and on the PC. The `bridge_core` test checks it 9.18 million times, including 1.5 million random steps against its invariants |
+| AETHER Studio against that logic | the self-test runs whole shadow runs against the firmware's own code in process: keep-alive, arming, a trip, a lost sensor, Stop, Disconnect |
+| Hardware drivers (timers, I2C, 1-Wire, UART, watchdog) | compiled to an 11 kB binary, **never run on the board** |
+| Motor, ESC, sensors, supply | not bought yet |
+
+The bring-up steps, the pin table and every limit with its default are in
+[`docs/bench/BRIDGE.md`](docs/bench/BRIDGE.md).
 
 Guards: the throttle is slew-limited (0.1 per tick), any fault flag or a current over the
 limit stops the run, **every exit path commands throttle 0**, a throttle command that is not
@@ -270,7 +286,7 @@ pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-ctest --test-dir build                 # 4 golden tests and the app self-test
+ctest --test-dir build                 # 4 golden tests, the bridge core test, the app self-test
 
 build/app/aether_studio                # the program
 build/app/aether_studio --vehicle plane
@@ -304,6 +320,7 @@ sim/        the machinery that runs a model through time: mission, multirotor, f
 hardware/   bench interface, virtual bench, wire protocol, shadow run. no sockets in here.
 analysis/   sweeps, validation against a spec, the data behind every study.
 app/        AETHER Studio (Qt 6 Widgets). draws, never computes physics.
+firmware/   the bench bridge for an STM32F407. logic proven on the PC, drivers not yet run.
 missions/   vehicle specs, mission profiles and the bench spec, as JSON.
 data/       OCV tables and measured propeller tables. read the provenance before trusting a number.
 tests/      cpp/ the tests, golden/ the reference numbers and the scripts that write them.
@@ -343,6 +360,7 @@ six and a propeller torque that was dimensionally wrong.
 | `hardware` | done. bench interface, virtual bench, ASCII and JSON protocol, shadow run |
 | `analysis` | done. motor and inverter sweeps, freeze / compare / summary, study data |
 | `app` | done. live simulation of three vehicles, studies, bench campaign, shadow run, TCP bench link |
+| `firmware/bench_bridge` | **in preparation.** protocol and safety logic proven on the PC, drivers compiled only, never flashed |
 | validation on a real bench | **not started.** virtual bench only so far |
 | thermal propagation | **not started.** temperature exists per block, not through the chain |
 | Monte Carlo and sensitivity | **not started** |
