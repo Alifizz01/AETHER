@@ -917,19 +917,472 @@ void test_bridge_random() {
     CHECK(answers > 20000 && pulses_over_zero > 20000 && limited > 1000);
 }
 
+// ------------------------------------------------------------------------------ 3d. DC motor profile (bench v0)
+br_adc_raw raw_counts(uint32_t bus, uint32_t cur, uint32_t emf, uint32_t n_on = 50, uint32_t n_off = 50) {
+    br_adc_raw r{};
+    r.n_on = n_on;
+    r.sum_bus = bus * n_on;
+    r.sum_cur = cur * n_on;
+    r.n_off = n_off;
+    r.sum_emf = emf * n_off;
+    return r;
+}
+
+void test_dc_conversions() {
+    br_config d;
+    br_config_default_dcmotor(&d);
+    CHECK(d.profile == BR_PROFILE_DCMOTOR && d.temp_sensor_present == 0 && d.speed_source == BR_SPEED_BACKEMF);
+    CHECK(d.ke_v_s_per_rad == 0.0);                                  // not set: no invented speed
+    CHECK(d.shunt_ohm == 1.0 && d.pwm_hz == 20000.0 && d.vref_v == 3.3 && d.bus_divider == 3.0 && d.emf_divider == 3.0);
+    CHECK(d.i_max_a * d.shunt_ohm <= 0.3 + 1e-12);                   // the ground shift rule of BRIDGE.md: I_max * R_shunt <= 0.3 V
+    CHECK(d.v_max_v > d.v_min_v && d.v_max_v < 3.3 * d.bus_divider); // the over-voltage limit is inside the ADC range
+    br_config e;
+    br_config_default(&e);
+    CHECK(e.profile == BR_PROFILE_ESC && e.temp_sensor_present == 1 && e.speed_source == BR_SPEED_EDGES);
+
+    // counts to volts: 4095 counts are vref, 1365 counts are a third of it
+    CHECK(br_adc_volts(0.0, 3.3) == 0.0);
+    CHECK(std::fabs(br_adc_volts(4095.0, 3.3) - 3.3) < 1e-12);
+    CHECK(std::fabs(br_adc_volts(1365.0, 3.3) - 1.1) < 1e-12);       // 4095 / 3 = 1365
+    // bus: 1.1 V at the pin through a divider of 3 is 3.3 V; the offset is taken off before the ratio
+    CHECK(std::fabs(br_dc_bus_v(1365.0, &d) - 3.3) < 1e-12);
+    d.bus_offset_v = 0.1;
+    CHECK(std::fabs(br_dc_bus_v(1365.0, &d) - 3.0) < 1e-12);         // (1.1 - 0.1) * 3
+    d.bus_offset_v = 0.0;
+    // current: 819 counts are 0.66 V (4095 / 5 = 819: 3.3 / 5), over 1 ohm that is 0.66 A, over 0.5 ohm 1.32 A
+    CHECK(std::fabs(br_dc_current_a(819.0, &d) - 0.66) < 1e-12);
+    d.shunt_ohm = 0.5;
+    CHECK(std::fabs(br_dc_current_a(819.0, &d) - 1.32) < 1e-12);
+    d.shunt_ohm = 1.0;
+    d.i_offset_v = 0.02;
+    CHECK(std::fabs(br_dc_current_a(819.0, &d) - 0.64) < 1e-12);     // (0.66 - 0.02) / 1
+    d.i_offset_v = 0.0;
+    // motor terminal: 2730 counts are 2.2 V at the pin, 6.6 V at the terminal; the offset is added after
+    CHECK(std::fabs(br_dc_motor_v(2730.0, &d) - 6.6) < 1e-12);
+    d.emf_offset_v = 0.5;
+    CHECK(std::fabs(br_dc_motor_v(2730.0, &d) - 7.1) < 1e-12);
+    d.emf_offset_v = 0.0;
+    // rpm = emf / ke * 60 / (2 pi): 3 V at ke 0.005 is 600 rad/s, 600 * 60 / 6.2831853 = 5729.5780 rpm; 0.5 V and 0.005 is 100 rad/s = 954.9297 rpm
+    CHECK(std::fabs(br_emf_to_rpm(3.0, 0.005) - 5729.5779513) < 1e-6);
+    CHECK(std::fabs(br_emf_to_rpm(0.5, 0.005) - 954.92965855) < 1e-6);
+    CHECK(br_emf_to_rpm(3.0, 0.0) == 0.0);                           // ke not set
+    CHECK(br_emf_to_rpm(3.0, -0.005) == 0.0 && br_emf_to_rpm(3.0, std::nan("")) == 0.0);
+    CHECK(br_emf_to_rpm(-1.0, 0.005) == 0.0 && br_emf_to_rpm(0.0, 0.005) == 0.0 && br_emf_to_rpm(std::nan(""), 0.005) == 0.0);
+    // PWM: 16 MHz / 20 kHz = 800 ticks; compare = duty * period
+    CHECK(br_pwm_period_ticks(&d) == 800);
+    d.pwm_hz = 1000.0;
+    CHECK(br_pwm_period_ticks(&d) == 16000);
+    d.pwm_hz = 0.0;
+    CHECK(br_pwm_period_ticks(&d) == 800);                           // a broken knob falls back to 20 kHz
+    CHECK(br_duty_to_compare(0.5, 800) == 400 && br_duty_to_compare(0.25, 800) == 200 && br_duty_to_compare(1.0, 800) == 800);
+    CHECK(br_duty_to_compare(1.5, 800) == 800 && br_duty_to_compare(-0.1, 800) == 0 && br_duty_to_compare(std::nan(""), 800) == 0);
+    CHECK(br_duty_to_compare(0.0, 800) == 0 && br_duty_to_compare(0.0004, 800) == 0 && br_duty_to_compare(0.001, 800) == 1);
+}
+
+void test_dc_outputs() {
+    br_config c;
+    br_config_default_dcmotor(&c);
+    br_dc_levels lv;
+    // every family: rest levels are all 0, so floating or reset outputs and the rest state agree
+    for (int fam = 0; fam < 4; ++fam) {
+        br_dc_driver_preset(&c, fam);
+        CHECK(c.dir1_rest == 0 && c.dir2_rest == 0 && c.en_rest == 0);
+        br_dc_outputs(&c, 0, &lv);
+        CHECK(lv.pwm_active == 0 && lv.dir1 == 0 && lv.dir2 == 0 && lv.en == 0);   // undriven
+    }
+    // running levels per family: dir1, dir2, en
+    const unsigned want[4][3] = {{0, 0, 1},    // DRV8833: PWM -> IN1, dir1 -> IN2 low, en -> nSLEEP high
+                                 {0, 0, 0},    // L9110:   PWM -> A-IA, dir1 -> A-IB low
+                                 {1, 0, 0},    // L298N:   PWM -> ENA, dir1 -> IN1 high, dir2 -> IN2 low
+                                 {0, 1, 1}};   // TB6612:  PWM -> AIN1, dir1 -> AIN2 low, dir2 -> PWMA high, en -> STBY high
+    for (int fam = 0; fam < 4; ++fam) {
+        br_dc_driver_preset(&c, fam);
+        br_dc_outputs(&c, 1, &lv);
+        CHECK(lv.pwm_active == 1 && lv.dir1 == want[fam][0] && lv.dir2 == want[fam][1] && lv.en == want[fam][2]);
+    }
+    // a rest level above 1 in the configuration is still a level of 0 or 1
+    c.dir1_rest = 7;
+    br_dc_outputs(&c, 0, &lv);
+    CHECK(lv.dir1 == 1);
+}
+
+void test_supervisor_no_temperature_sensor() {
+    // temp_sensor_present = 0: no temperature trip, no temperature sensor bit, whatever the temperature inputs say; the rest still trips
+    {
+        Rig r;
+        r.c.temp_sensor_present = 0;
+        r.m.temp_age_ms = 0xFFFFFFFFu;   // never read
+        r.m.temp_c = 500.0;
+        r.arm();
+        r.run(0.3, 3000);
+        CHECK(r.s.state == BR_RUNNING && r.s.status == 0 && r.s.out == 0.3);
+        r.m.temp_c = std::nan("");
+        r.run(0.3, 1000);
+        CHECK(r.s.state == BR_RUNNING && r.s.status == 0);
+        r.m.temp_age_ms = 90000;
+        r.run(0.3, 1000);
+        CHECK(r.s.state == BR_RUNNING && r.s.status == 0);
+    }
+    // and on power-up the bridge is not tripped by the missing sensor
+    {
+        Rig r;
+        r.c.temp_sensor_present = 0;
+        r.m.temp_age_ms = 0xFFFFFFFFu;
+        r.run(0.0, 300);
+        CHECK(r.s.state == BR_ARMING || r.s.state == BR_DISARMED);
+        CHECK(r.s.status == 0);
+    }
+    // the other causes still trip, with their own bits
+    struct Case { uint32_t bit; void (*apply)(br_meas&); };
+    const Case cases[] = {
+        {BR_ST_OVERCURRENT, [](br_meas& m) { m.i_dc_a = 4.5; }},
+        {BR_ST_OVERVOLTAGE, [](br_meas& m) { m.u_bus_v = 14.0; }},
+        {BR_ST_UNDERVOLTAGE, [](br_meas& m) { m.u_bus_v = 8.0; }},
+        {BR_ST_SENSOR_POWER, [](br_meas& m) { m.ina_ok = 0; }},
+        {BR_ST_OVERSPEED, [](br_meas& m) { m.rpm = 9000.0; }},
+    };
+    for (const Case& cs : cases) {
+        Rig r;
+        r.c.temp_sensor_present = 0;
+        r.m.temp_age_ms = 0xFFFFFFFFu;
+        r.arm();
+        r.run(0.3, 2000);
+        cs.apply(r.m);
+        r.send(0.3);
+        r.tick(r.c.sensor_fail_ticks);
+        CHECK(r.s.state == BR_TRIPPED && r.s.status == cs.bit);   // that bit only: never the temperature bits
+    }
+}
+
+void test_temperature_none_value() {
+    // the "no sensor" value must be a number the unchanged PC decoder accepts, and it must not be a possible reading
+    CHECK(BR_TEMP_NONE_C == -999.0 && BR_TEMP_NONE_C < -273.15);
+    const std::string line = aether::encode_ascii_telemetry(4.95, 0.081, 0.0, BR_TEMP_NONE_C, 0);
+    CHECK(line == "TLM:U_BUS=4.95,I_DC=0.081,RPM=0.0,TEMP_C=-999.0,STATUS=0\n");
+    try {
+        const aether::Telemetry t = aether::decode_ascii_telemetry(line);
+        CHECK(t.temp_c == BR_TEMP_NONE_C && t.status == 0 && t.u_bus == 4.95);
+    } catch (const std::exception&) {
+        CHECK(!"the C++ decoder refused the no-sensor temperature");
+    }
+    char buf[BR_TLM_MAX];
+    const size_t n = br_format_telemetry(buf, sizeof buf, 4.95, 0.081, 0.0, BR_TEMP_NONE_C, 0);
+    CHECK(std::string(buf, n) == line);
+}
+
+struct SimDc {
+    br_bridge b;
+    uint32_t now = 0;
+    br_adc_raw raw;
+    double edge_rpm = 0.0;
+    std::vector<std::string> replies;
+    SimDc() {
+        br_bridge_init_profile(&b, 0, 16.0, BR_PROFILE_DCMOTOR);
+        raw = raw_counts(2048, 100, 1000);   // 4.95 V, 0.081 A, 2.42 V at the motor terminal
+    }
+    int feed(const std::string& bytes) {
+        int n = 0;
+        for (unsigned char c : bytes) n += br_bridge_feed(&b, c, now);
+        return n;
+    }
+    void tick(int n = 1) {
+        for (int i = 0; i < n; ++i) {
+            now += 10;
+            br_bridge_tick_dc(&b, now, &raw, edge_rpm);
+            char buf[BR_TLM_MAX];
+            for (size_t k; (k = br_bridge_reply(&b, buf, sizeof buf)) > 0;) replies.emplace_back(buf, k);
+        }
+    }
+    void run(double duty, int ms) {
+        for (int t = 0; t < ms; t += 100) { feed(aether::encode_ascii_command(duty, 5.0)); tick(10); }
+    }
+    void arm() { run(0.0, 100); run(0.0, static_cast<int>(b.cfg.arm_hold_ms) + 200); }
+};
+
+void test_dc_bridge() {
+    // power-up: undriven, and the first answer has the hand-computed numbers and the no-sensor temperature
+    {
+        SimDc s;
+        CHECK(s.b.sup.state == BR_DISARMED && s.b.dc.pwm_active == 0 && s.b.dc.dir1 == 0 && s.b.dc.dir2 == 0 && s.b.dc.en == 0 && s.b.pwm_compare == 0);
+        s.feed("SET:DUTY=0.0000,U_BUS=5.00\n");
+        s.tick();
+        CHECK(s.replies.size() == 1);
+        // 2048 counts: 2048 * 3.3 / 4095 = 1.6504 V, times 3 = 4.9512 V.  100 counts: 0.0806 V over 1 ohm = 0.081 A.  ke is not set: 0.0 rpm
+        if (s.replies.size() == 1) CHECK(s.replies[0] == "TLM:U_BUS=4.95,I_DC=0.081,RPM=0.0,TEMP_C=-999.0,STATUS=0\n");
+        CHECK(s.b.sup.state == BR_ARMING && s.b.dc.pwm_active == 0 && s.b.dc.en == 0);   // arming: still undriven
+    }
+    // armed and running: the driver is enabled and the PWM compare value is the duty times the period
+    {
+        SimDc s;
+        s.arm();
+        CHECK(s.b.sup.state == BR_RUNNING && s.b.dc.pwm_active == 1 && s.b.dc.en == 1 && s.b.pwm_compare == 0);
+        s.run(0.2, 1000);
+        CHECK(s.b.sup.out == 0.2 && s.b.pwm_compare == 160);                // 0.2 * 800
+        s.run(1.0, 2000);
+        CHECK(s.b.sup.out == s.b.cfg.duty_max && s.b.pwm_compare == 400);   // 0.5 * 800, held at the hard maximum
+        CHECK(aether::decode_ascii_telemetry(s.replies.back()).status == BR_ST_DUTY_LIMITED);
+        // a trip: the output pins are undriven in the same tick, although the reported output ramps down
+        s.raw = raw_counts(2048, 700, 1000);     // 700 counts: 0.564 A, above the 0.3 A limit
+        s.feed(aether::encode_ascii_command(0.5, 5.0));
+        s.tick();
+        CHECK(s.b.sup.state == BR_TRIPPED && s.b.sup.out > 0.0);
+        CHECK(s.b.dc.pwm_active == 0 && s.b.pwm_compare == 0 && s.b.dc.dir1 == 0 && s.b.dc.dir2 == 0 && s.b.dc.en == 0);
+        CHECK((aether::decode_ascii_telemetry(s.replies.back()).status & BR_ST_OVERCURRENT) != 0);
+        // a link timeout is undriven as well
+        SimDc t;
+        t.arm();
+        t.run(0.3, 1000);
+        CHECK(t.b.dc.pwm_active == 1);
+        t.tick(60);
+        CHECK(t.b.sup.state == BR_DISARMED && t.b.dc.pwm_active == 0 && t.b.pwm_compare == 0 && t.b.dc.en == 0);
+    }
+    // the ADC: a time out in any sample, or no sample at all, is a power sensor failure and trips
+    {
+        SimDc s;
+        s.arm();
+        s.run(0.2, 500);
+        s.raw.faults = 1;
+        s.tick(3);
+        CHECK(s.b.sup.state == BR_TRIPPED && (s.b.sup.status & BR_ST_SENSOR_POWER) && s.b.dc.pwm_active == 0);
+        SimDc u;
+        u.arm();
+        u.run(0.2, 500);
+        u.raw = raw_counts(2048, 100, 1000, 0, 0);   // the sampling interrupt never ran
+        u.tick(3);
+        CHECK(u.b.sup.state == BR_TRIPPED && (u.b.sup.status & BR_ST_SENSOR_POWER));
+        // one bad tick is not enough (sensor_fail_ticks = 3), but the throttle does not rise during it
+        SimDc v;
+        v.arm();
+        v.run(0.3, 500);
+        const double before = v.b.sup.out;
+        v.raw.faults = 1;
+        v.feed(aether::encode_ascii_command(0.5, 5.0));
+        v.tick();
+        CHECK(v.b.sup.state == BR_RUNNING && v.b.sup.out == before);
+    }
+    // duty between 0 and on_duty_min: the on-time is too short, the last bus voltage and current are held
+    {
+        SimDc s;
+        s.arm();
+        s.feed(aether::encode_ascii_command(0.1, 5.0));
+        s.tick();                                          // the output is 0.005 now, bus 4.95 V and 0.081 A were measured at duty 0
+        s.raw = raw_counts(100, 3000, 1000);               // junk that must not be used while the duty is between 0 and 0.15
+        for (int i = 0; i < 30; ++i) {
+            if (i % 10 == 0) s.feed(aether::encode_ascii_command(0.1, 5.0));
+            s.tick();
+            if (s.b.sup.out > 0.0 && s.b.sup.out < s.b.cfg.on_duty_min) CHECK(s.b.sup.state == BR_RUNNING);
+        }
+        CHECK(s.b.sup.out == 0.1 && s.b.sup.state == BR_RUNNING);
+        CHECK(std::fabs(s.b.meas.u_bus_v - 4.9512) < 1e-3 && std::fabs(s.b.meas.i_dc_a - 0.0806) < 1e-3);   // held
+        // from on_duty_min up the new values are taken: 3000 counts are 2.417 A and trip
+        s.run(0.2, 500);
+        CHECK(s.b.sup.state == BR_TRIPPED && (s.b.sup.status & BR_ST_OVERCURRENT));
+    }
+    // back-EMF: invalid above emf_duty_max (last value kept), valid again below it; and at duty 0 it is valid
+    {
+        SimDc s;
+        s.b.cfg.duty_max = 0.95;
+        s.b.cfg.rise_step = 0.05;
+        s.b.cfg.fall_step = 0.05;
+        s.arm();
+        s.tick(3);
+        CHECK(s.b.emf_valid == 1 && std::fabs(s.b.emf_v - 2.41758) < 1e-4);      // 1000 counts: 0.80586 V * 3
+        s.raw = raw_counts(2048, 100, 2000);                                      // the motor speeds up: 4.835 V
+        s.run(0.5, 400);
+        CHECK(s.b.sup.out == 0.5 && s.b.emf_valid == 1 && std::fabs(s.b.emf_v - 4.83516) < 1e-4);
+        s.run(0.9, 600);
+        CHECK(s.b.sup.out == 0.9 && s.b.emf_valid == 0);                          // no usable off-time at duty 0.9
+        const double held = s.b.emf_v;
+        s.raw = raw_counts(2048, 100, 3000);                                      // 7.253 V at the terminal, but it must not be taken
+        s.run(0.9, 300);
+        CHECK(s.b.emf_valid == 0 && s.b.emf_v == held);                           // held at the last valid value
+        s.run(0.4, 600);
+        CHECK(s.b.sup.out == 0.4 && s.b.emf_valid == 1 && std::fabs(s.b.emf_v - 7.25275) < 1e-4);   // valid again, new value
+        // no off-time sample at all: invalid, value kept
+        s.raw = raw_counts(2048, 100, 500, 50, 0);
+        s.tick();
+        CHECK(s.b.emf_valid == 0 && std::fabs(s.b.emf_v - 7.25275) < 1e-4);
+    }
+    // while the output is above emf_duty_max, each tick's emf_valid is 0 (checked tick by tick)
+    {
+        SimDc s;
+        s.b.cfg.duty_max = 0.95;
+        s.b.cfg.rise_step = 0.05;
+        s.arm();
+        int invalid_above = 0;
+        for (int i = 0; i < 100; ++i) {
+            if (i % 10 == 0) s.feed(aether::encode_ascii_command(0.9, 5.0));
+            const double duty_before = s.b.sup.out;
+            s.tick();
+            if (duty_before > s.b.cfg.emf_duty_max) { CHECK(s.b.emf_valid == 0); ++invalid_above; }
+            else CHECK(s.b.emf_valid == 1);
+        }
+        CHECK(invalid_above > 20);
+    }
+    // speed: 0 while ke is not set, back-EMF estimate once it is, edges or none by configuration
+    {
+        SimDc s;
+        s.raw = raw_counts(2048, 100, 1365);                 // 1365 counts: 1.1 V at the pin, 3.3 V at the motor terminal
+        s.arm();
+        s.feed("SET:DUTY=0.0000\n");
+        s.tick();
+        CHECK(aether::decode_ascii_telemetry(s.replies.back()).rpm == 0.0);   // ke unset: nothing invented
+        s.b.cfg.ke_v_s_per_rad = 0.005;                      // 3.3 V / 0.005 = 660 rad/s = 6302.54 rpm
+        s.feed("SET:DUTY=0.0000\n");
+        s.tick();
+        CHECK(s.replies.back() == "TLM:U_BUS=4.95,I_DC=0.081,RPM=6302.5,TEMP_C=-999.0,STATUS=0\n");
+        s.b.cfg.speed_source = BR_SPEED_NONE;
+        s.feed("SET:DUTY=0.0000\n");
+        s.tick();
+        CHECK(aether::decode_ascii_telemetry(s.replies.back()).rpm == 0.0);
+        s.b.cfg.speed_source = BR_SPEED_EDGES;
+        s.edge_rpm = 1234.5;
+        s.feed("SET:DUTY=0.0000\n");
+        s.tick();
+        CHECK(aether::decode_ascii_telemetry(s.replies.back()).rpm == 1234.5);
+    }
+    // overspeed through the back-EMF estimate: ke 0.002, 2482 counts = 6.0 V at the terminal = 28648 rpm, above rpm_max
+    {
+        SimDc s;
+        s.b.cfg.ke_v_s_per_rad = 0.002;
+        s.arm();
+        s.raw = raw_counts(2048, 100, 2482);
+        s.feed("SET:DUTY=0.0000\n");
+        s.tick();
+        CHECK(s.b.sup.state == BR_TRIPPED && (s.b.sup.status & BR_ST_OVERSPEED));
+    }
+    // the telemetry current: measured motor current by default, duty times it when asked for the DC bus average
+    {
+        SimDc s;
+        s.b.cfg.i_max_a = 1.0;
+        s.raw = raw_counts(2048, 410, 1000);                 // 410 counts: 0.3304 A, above the default limit of 0.3 A
+        s.arm();
+        s.run(0.2, 600);
+        CHECK(aether::decode_ascii_telemetry(s.replies.back()).i_dc == 0.330);
+        s.b.cfg.i_report_scaled = 1;
+        s.feed(aether::encode_ascii_command(0.2, 5.0));
+        s.tick();
+        CHECK(std::fabs(aether::decode_ascii_telemetry(s.replies.back()).i_dc - 0.2 * 0.3304) < 0.0006);
+    }
+    // an ESC profile bridge still writes its real temperature
+    {
+        Sim s;
+        s.arm();
+        s.feed(aether::encode_ascii_command(0.0, 12.0));
+        s.tick();
+        CHECK(aether::decode_ascii_telemetry(s.replies.back()).temp_c == 25.0);
+        CHECK(s.b.cfg.profile == BR_PROFILE_ESC);
+    }
+}
+
+// the DC bridge path with random bytes, drivers, ADC values and faults: the safety invariants of the output pins
+void test_dc_random() {
+    std::mt19937_64 rng(777);
+    auto u01 = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); };
+    long answers = 0, driving = 0, undriven_checks = 0, emf_invalid = 0;
+    for (int q = 0; q < 100; ++q) {
+        SimDc s;
+        const int fam = q % 4;
+        br_dc_driver_preset(&s.b.cfg, fam);
+        br_dc_levels run_lv;
+        br_dc_outputs(&s.b.cfg, 1, &run_lv);
+        s.b.cfg.ke_v_s_per_rad = (q % 3 == 0) ? 0.0 : 0.004;
+        const uint32_t period = br_pwm_period_ticks(&s.b.cfg);
+        int fault_left = 0, fault_kind = 0, silence = 0;
+        for (int t = 0; t < 3000; ++t) {
+            std::string bytes;
+            if (silence > 0) --silence;
+            else {
+                if (u01() < 0.004) silence = 1 + static_cast<int>(rng() % 90);
+                if (u01() < 0.3) {
+                    const double pick = u01();
+                    const double d = pick < 0.3 ? 0.0 : pick < 0.6 ? u01() : u01() * s.b.cfg.duty_max;
+                    bytes = aether::encode_ascii_command(d, 5.0);
+                }
+                if (u01() < 0.02) bytes += std::string(1 + rng() % 90, static_cast<char>(rng() & 0xFF)) + "\n";
+            }
+            s.feed(bytes);
+            // nominal ADC sums with a little noise
+            const uint32_t jitter = static_cast<uint32_t>(rng() % 20);
+            s.raw = raw_counts(2040 + jitter, 90 + jitter, 800 + 5 * jitter, 40 + static_cast<uint32_t>(rng() % 20), 40 + static_cast<uint32_t>(rng() % 20));
+            if (fault_left == 0 && u01() < 0.004) { fault_kind = static_cast<int>(rng() % 6); fault_left = 1 + static_cast<int>(rng() % 25); }
+            if (fault_left > 0) {
+                --fault_left;
+                if (fault_kind == 0) s.raw = raw_counts(2048, 900, 1000);          // over-current
+                else if (fault_kind == 1) s.raw.faults = 1;                         // ADC time out
+                else if (fault_kind == 2) s.raw = raw_counts(2048, 100, 1000, 0, 0);  // no samples
+                else if (fault_kind == 3) s.raw = raw_counts(3500, 100, 1000);     // 8.4 V: over-voltage
+                else if (fault_kind == 4) s.raw = raw_counts(2048, 100, 4095, 50, 0);   // no off-time samples
+                else s.raw = raw_counts(2048, 100, 4095);                           // very fast: 9.9 V terminal
+            }
+            const double out_before = s.b.sup.out;
+            const size_t before = s.replies.size();
+            const uint32_t pending_before = s.b.pending;
+            s.tick();
+            const br_bridge& b = s.b;
+            // THE invariants of the pins: undriven unless RUNNING, and the rest levels are all 0
+            if (b.sup.state != BR_RUNNING) {
+                CHECK(b.dc.pwm_active == 0 && b.pwm_compare == 0 && b.dc.dir1 == 0 && b.dc.dir2 == 0 && b.dc.en == 0);
+                ++undriven_checks;
+            } else {
+                CHECK(b.dc.pwm_active == 1 && b.dc.dir1 == run_lv.dir1 && b.dc.dir2 == run_lv.dir2 && b.dc.en == run_lv.en);
+                CHECK(b.pwm_compare == br_duty_to_compare(b.sup.out, period));
+                CHECK(b.pwm_compare <= br_duty_to_compare(b.cfg.duty_max, period));
+                if (b.pwm_compare > 0) ++driving;
+            }
+            CHECK(b.sup.out >= 0.0 && b.sup.out <= b.cfg.duty_max);
+            // the back-EMF flag follows the duty of the tick that just ended
+            const bool want_valid = s.raw.faults == 0 && s.raw.n_off > 0 && out_before <= b.cfg.emf_duty_max;
+            CHECK((b.emf_valid != 0) == want_valid);
+            if (!want_valid) ++emf_invalid;
+            // the answers: one per command, all parse, no temperature is invented, status matches
+            const size_t got = s.replies.size() - before;
+            CHECK(got == pending_before && b.pending == 0);
+            answers += static_cast<long>(got);
+            for (size_t k = before; k < s.replies.size(); ++k) {
+                try {
+                    const aether::Telemetry tm = aether::decode_ascii_telemetry(s.replies[k]);
+                    CHECK(tm.temp_c == BR_TEMP_NONE_C);
+                    CHECK(tm.status == static_cast<int>(b.sup.status));
+                    CHECK(tm.u_bus >= 0.0 && tm.rpm >= 0.0);
+                    if (b.cfg.ke_v_s_per_rad == 0.0) CHECK(tm.rpm == 0.0);          // no speed without ke
+                    CHECK((tm.status & (BR_ST_OVERTEMP | BR_ST_SENSOR_TEMP)) == 0);
+                } catch (const std::exception&) {
+                    CHECK(!"the library could not parse a line of the DC bridge");
+                }
+            }
+            ++g_random_steps;
+        }
+    }
+    std::printf("  DC profile path: %ld answers, %ld ticks driving, %ld ticks checked undriven, %ld ticks with the back-EMF held\n", answers, driving, undriven_checks, emf_invalid);
+    CHECK(answers > 15000 && driving > 10000 && undriven_checks > 50000 && emf_invalid > 1000);
+}
+
 // ------------------------------------------------------------------------------ 4. randomized
 struct Fault { int kind = -1; int left = 0; };
 
-void apply_fault(br_meas& m, int kind) {
+// a healthy measurement for a configuration, and a measurement that breaks exactly one limit of it
+br_meas nominal(const br_config& c) {
+    br_meas m{};
+    m.u_bus_v = 0.5 * (c.v_min_v + c.v_max_v);
+    m.i_dc_a = 0.1 * c.i_max_a;
+    m.rpm = 0.3 * c.rpm_max;
+    m.temp_c = 30.0;
+    m.ina_ok = 1;
+    m.temp_age_ms = 100;
+    return m;
+}
+
+void apply_fault(br_meas& m, int kind, const br_config& c) {
     switch (kind) {
-        case 0: m.i_dc_a = 6.0; break;
-        case 1: m.i_dc_a = -6.0; break;
-        case 2: m.u_bus_v = 15.0; break;
-        case 3: m.u_bus_v = 5.0; break;
-        case 4: m.temp_c = 95.0; break;
+        case 0: m.i_dc_a = 2.0 * c.i_max_a; break;
+        case 1: m.i_dc_a = -2.0 * c.i_max_a; break;
+        case 2: m.u_bus_v = c.v_max_v + 1.0; break;
+        case 3: m.u_bus_v = 0.5 * c.v_min_v; break;
+        case 4: m.temp_c = c.temp_max_c + 15.0; break;
         case 5: m.ina_ok = 0; break;
         case 6: m.temp_age_ms = 9000; break;
-        case 7: m.rpm = 12000.0; break;
+        case 7: m.rpm = 1.5 * c.rpm_max; break;
         case 8: m.i_dc_a = std::nan(""); break;
         default: break;
     }
@@ -946,7 +1399,7 @@ void random_run(const br_config& cfg, uint64_t seed, int sequences, int ticks, R
         br_sup s;
         br_sup_init(&s, 0);
         br_cmd cmd{};
-        br_meas m = Rig::good();
+        br_meas m = nominal(c);
         uint32_t now = static_cast<uint32_t>(rng());   // any start, wraps included
         Fault f;
         int silence = 0;
@@ -955,7 +1408,7 @@ void random_run(const br_config& cfg, uint64_t seed, int sequences, int ticks, R
         uint32_t arm_started = 0;
         for (int t = 0; t < ticks; ++t) {
             now += 10;
-            m = Rig::good();
+            m = nominal(c);
             // command traffic
             bool sent = false;
             double sent_duty = -1.0;
@@ -976,7 +1429,7 @@ void random_run(const br_config& cfg, uint64_t seed, int sequences, int ticks, R
             // faults
             if (f.left == 0 && u01() < 0.004) { f.kind = static_cast<int>(rng() % 9); f.left = 1 + static_cast<int>(rng() % 25); }
             const bool fault_now = f.left > 0;
-            if (fault_now) { apply_fault(m, f.kind); --f.left; }
+            if (fault_now) { apply_fault(m, f.kind, c); --f.left; }
 
             const br_state prev_state = s.state;
             const double prev_out = s.out;
@@ -1023,8 +1476,10 @@ void random_run(const br_config& cfg, uint64_t seed, int sequences, int ticks, R
                 if (tripped_ticks >= ramp_ticks) CHECK(s.out == 0.0);
             }
             // the causes that are checked directly every tick must trip in the tick they appear
-            if (fault_now && (f.kind == 0 || f.kind == 1 || f.kind == 2 || f.kind == 4 || f.kind == 7 || f.kind == 8)) CHECK(s.state == BR_TRIPPED);
-            if (fault_now && f.kind == 6) CHECK(s.state == BR_TRIPPED);
+            if (fault_now && (f.kind == 0 || f.kind == 1 || f.kind == 2 || f.kind == 7 || f.kind == 8)) CHECK(s.state == BR_TRIPPED);
+            if (fault_now && (f.kind == 4 || f.kind == 6) && c.temp_sensor_present) CHECK(s.state == BR_TRIPPED);
+            // without a temperature sensor the two temperature causes and their bits do not exist
+            if (!c.temp_sensor_present) CHECK((s.status & (BR_ST_OVERTEMP | BR_ST_SENSOR_TEMP)) == 0);
             if (fault_now && f.kind == 3 && prev_out > 0.0) CHECK(s.state == BR_TRIPPED);
             if (s.state == BR_RUNNING) ++st.running_ticks;
             if (s.out > 0.0) ++st.spinning_ticks;
@@ -1048,6 +1503,22 @@ void test_random() {
     b.arm_hold_ms = 300;
     b.sensor_fail_ticks = 1;
     random_run(b, 2, 300, 2000, st);
+    // the DC motor profile: its own limits, no temperature sensor; and the ESC limits with the temperature sensor switched off
+    br_config d;
+    br_config_default_dcmotor(&d);
+    random_run(d, 3, 300, 2000, st);
+    br_config d2 = d;
+    d2.duty_max = 0.9;
+    d2.rise_step = 0.05;
+    d2.fall_step = 0.05;
+    d2.fall_step_trip = 0.3;
+    d2.cmd_timeout_ms = 200;
+    d2.arm_hold_ms = 100;
+    d2.sensor_fail_ticks = 2;
+    random_run(d2, 4, 300, 2000, st);
+    br_config a2 = a;
+    a2.temp_sensor_present = 0;
+    random_run(a2, 5, 100, 2000, st);
     std::printf("  random: %ld sequences, %ld steps, %ld trips, %ld re-armings from a trip, %ld ticks running, %ld ticks with output > 0, %ld link losses, %ld running ticks with bit 1024\n",
                 st.sequences, g_random_steps, st.trips, st.rearms, st.running_ticks, st.spinning_ticks, st.link_loss, st.limited_ticks);
     // the invariants must not be vacuous
@@ -1163,10 +1634,16 @@ int main() {
     test_telemetry();
     test_framer();
     test_supervisor();
+    test_supervisor_no_temperature_sensor();
     test_duty_limited();
     test_bridge_path();
     test_random();
     test_bridge_random();
+    test_dc_conversions();
+    test_dc_outputs();
+    test_temperature_none_value();
+    test_dc_bridge();
+    test_dc_random();
     test_conversions();
     std::printf("checks: %ld, random steps: %ld, failed: %ld\n", g_checks, g_random_steps, g_failed);
     if (g_failed != 0) {

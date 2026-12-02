@@ -38,15 +38,16 @@ void br_sup_step(br_sup *s, const br_config *c, uint32_t now_ms, const br_cmd *c
     if (m->ina_ok) s->ina_fail = 0;
     else if (s->ina_fail < 0xFFFFFFFFu) s->ina_fail++;
     if (s->ina_fail >= c->sensor_fail_ticks) f |= BR_ST_SENSOR_POWER;
+    /* temp_sensor_present = 0 (bench without a temperature sensor): neither the sensor failure nor the temperature limit is armed */
     const int temp_fresh = m->temp_age_ms <= c->temp_stale_ms;
-    if (!temp_fresh) f |= BR_ST_SENSOR_TEMP;
+    if (c->temp_sensor_present && !temp_fresh) f |= BR_ST_SENSOR_TEMP;
     if (m->ina_ok) {
         if (!(dabs(m->i_dc_a) <= c->i_max_a)) f |= BR_ST_OVERCURRENT;
         if (!(m->u_bus_v <= c->v_max_v)) f |= BR_ST_OVERVOLTAGE;
         /* the bus is dead while the DC switch is open: only a throttle on a dead bus is a fault */
         if (s->out > 0.0 && !(m->u_bus_v >= c->v_min_v)) f |= BR_ST_UNDERVOLTAGE;
     }
-    if (temp_fresh && !(m->temp_c <= c->temp_max_c)) f |= BR_ST_OVERTEMP;
+    if (c->temp_sensor_present && temp_fresh && !(m->temp_c <= c->temp_max_c)) f |= BR_ST_OVERTEMP;
     if (!(m->rpm <= c->rpm_max)) f |= BR_ST_OVERSPEED;
 
     /* 2. state */

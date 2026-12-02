@@ -41,6 +41,74 @@ void br_config_default(br_config *c) {
     c->speed_timeout_s = 0.5;     /* s: speeds below 120 rpm with one mark read 0 */
     c->speed_filter_alpha = 0.3;
     c->speed_glitch_rpm = 30000.0;
+    /* profile: ESC, with the DS18B20 and the speed edges. The DC motor fields are harmless defaults here. */
+    c->profile = BR_PROFILE_ESC;
+    c->temp_sensor_present = 1;
+    c->speed_source = BR_SPEED_EDGES;
+    c->vref_v = 3.3;
+    c->bus_divider = 1.0;
+    c->emf_divider = 1.0;
+    c->emf_duty_max = 0.70;
+    c->on_duty_min = 0.15;
+    c->pwm_hz = 20000.0;
+}
+
+/* Bench v0: brushed DC motor, driver board from the parts box, 5 V (USB power bank) or about 6 V (four AA cells).
+ * Every value below is a GUESS for a small toy motor and has to be tuned on the bench. */
+void br_config_default_dcmotor(br_config *c) {
+    br_config_default(c);
+    c->profile = BR_PROFILE_DCMOTOR;
+    c->temp_sensor_present = 0;            /* no temperature sensor on this bench */
+    c->speed_source = BR_SPEED_BACKEMF;
+    c->ke_v_s_per_rad = 0.0;               /* NOT SET: the back-EMF speed reads 0 rpm until the owner sets a ke he has found */
+    /* limits */
+    c->i_max_a = 0.3;                      /* A. With the 1 ohm shunt that is 0.3 V of ground shift at the limit: see the shunt rule in BRIDGE.md */
+    c->v_max_v = 7.5;                      /* V. Four fresh AA cells are about 6.4 V open circuit, a USB power bank 5.0 to 5.3 V */
+    c->v_min_v = 4.0;                      /* V, only while a throttle is applied. A loaded USB power bank or tired cells sag to about 4.5 V */
+    c->rpm_max = 20000.0;                  /* rpm, a guess for a small toy motor, only used when a speed source is on */
+    /* throttle path */
+    c->duty_max = 0.50;                    /* first runs stay at half of the supply voltage */
+    c->rise_step = 0.005;                  /* duty per 10 ms tick: 0.5 per second */
+    c->fall_step = 0.010;                  /* duty per tick: 0.5 to 0 in 0.5 s */
+    c->fall_step_trip = 0.050;             /* duty per tick. The DC output is undriven at once on a trip, this only paces the reported output */
+    /* ADC conversions */
+    c->shunt_ohm = 1.0;                    /* ohm, low-side shunt between the driver ground and the supply ground */
+    c->vref_v = 3.3;                       /* V, nominal. Measure the 3V3 pin of the board and set it */
+    c->bus_divider = 3.0;                  /* 20 kohm over 10 kohm: 9.9 V full scale, so the 7.5 V limit can be seen */
+    c->emf_divider = 3.0;                  /* same divider on the motor terminal */
+    c->emf_duty_max = 0.70;                /* guess: off-time 15 us at 20 kHz, enough for a flyback to die and one conversion */
+    c->on_duty_min = 0.15;                 /* guess: on-time 7.5 us at 20 kHz, one conversion of current then bus voltage */
+    c->pwm_hz = 20000.0;
+    c->i_report_scaled = 0;
+    br_dc_driver_preset(c, BR_DRV_DRV8833);
+}
+
+/* How each driver family is wired to the four outputs (PWM pin, dir1, dir2, en). All rest levels are 0: a floating
+ * or reset output must leave every driver undriven, and the firmware starts with all four pins low. */
+void br_dc_driver_preset(br_config *c, int family) {
+    c->dir1_rest = c->dir2_rest = c->en_rest = 0;
+    c->dir1_run = c->dir2_run = c->en_run = 0;
+    switch (family) {
+        case BR_DRV_L9110:   /* PWM -> A-IA, dir1 -> A-IB held low. dir2 and en unused */
+            break;
+        case BR_DRV_L298N:   /* PWM -> ENA (jumper removed), dir1 -> IN1 high, dir2 -> IN2 low. en unused */
+            c->dir1_run = 1;
+            break;
+        case BR_DRV_TB6612:  /* coast style: PWM -> AIN1, dir1 -> AIN2 low, dir2 -> PWMA high, en -> STBY high */
+            c->dir2_run = 1;
+            c->en_run = 1;
+            break;
+        default:             /* BR_DRV_DRV8833: PWM -> xIN1, dir1 -> xIN2 low, en -> nSLEEP high */
+            c->en_run = 1;
+            break;
+    }
+}
+
+void br_dc_outputs(const br_config *c, int driving, br_dc_levels *out) {
+    out->pwm_active = driving ? 1 : 0;
+    out->dir1 = (uint8_t)((driving ? c->dir1_run : c->dir1_rest) ? 1 : 0);
+    out->dir2 = (uint8_t)((driving ? c->dir2_run : c->dir2_rest) ? 1 : 0);
+    out->en = (uint8_t)((driving ? c->en_run : c->en_rest) ? 1 : 0);
 }
 
 uint32_t br_duty_to_ticks(double duty, double min_us, double max_us, double ticks_per_us) {
@@ -118,4 +186,39 @@ double br_speed_rpm(br_speed *sp, const br_config *c, uint32_t now_ts) {
         return 0.0;
     }
     return sp->have_rpm ? sp->rpm : 0.0;
+}
+
+/* ------------------------------------------------------------------ DC motor profile conversions */
+double br_adc_volts(double counts, double vref_v) { return counts * vref_v / BR_ADC_FULL_SCALE; }
+
+double br_dc_bus_v(double counts, const br_config *c) {
+    return (br_adc_volts(counts, c->vref_v) - c->bus_offset_v) * c->bus_divider;
+}
+
+double br_dc_current_a(double counts, const br_config *c) {
+    return (br_adc_volts(counts, c->vref_v) - c->i_offset_v) / c->shunt_ohm;
+}
+
+double br_dc_motor_v(double counts, const br_config *c) {
+    return br_adc_volts(counts, c->vref_v) * c->emf_divider + c->emf_offset_v;
+}
+
+double br_emf_to_rpm(double emf_v, double ke_v_s_per_rad) {
+    /* simplification: ke is one number for both directions and all temperatures; the speed is only as good as it */
+    if (!(ke_v_s_per_rad > 0.0) || !(emf_v > 0.0)) return 0.0;
+    return emf_v / ke_v_s_per_rad * 60.0 / 6.283185307179586;
+}
+
+uint32_t br_pwm_period_ticks(const br_config *c) {
+    if (!(c->pwm_hz > 0.0) || !(c->counts_per_s > 0.0)) return 800;   /* 20 kHz at 16 MHz */
+    const double t = c->counts_per_s / c->pwm_hz;
+    if (t < 2.0) return 2;
+    if (t > 4.0e9) return 4000000000u;
+    return (uint32_t)(t + 0.5);
+}
+
+uint32_t br_duty_to_compare(double duty, uint32_t period_ticks) {
+    if (!(duty > 0.0)) return 0;                 /* nan and negative */
+    if (duty >= 1.0) return period_ticks;
+    return (uint32_t)(duty * (double)period_ticks + 0.5);
 }

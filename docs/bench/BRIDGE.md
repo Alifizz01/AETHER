@@ -1,6 +1,8 @@
 # Bench bridge: STM32F407 firmware for the real motor test bench
 
-**Status: written and built, never run on a board.** The core logic (protocol, safety supervisor,
+**Status: written and built, never run on a board.** Two hardware profiles share one core: **`dcmotor`**
+(the default: a brushed DC motor behind an H-bridge board, measured with the STM32's own ADC, "Bench v0" below) and **`esc`** (a
+brushless motor with a hobby ESC, INA226, DS18B20). The core logic (protocol, safety supervisor,
 conversions) is proven on the PC by `bridge_core` in CTest. The hardware layer (`hal/`) has only been
 compiled. Nothing has been flashed, nothing has spun. Every on-board step below is marked
 `NEVER EXECUTED`.
@@ -20,9 +22,10 @@ AETHER Studio (PC)                        STM32F407 board                       
                                                                   PA5      edges  <-- speed sensor (IR or Hall)
 ```
 
-The PC sends `SET:DUTY=<d>,U_BUS=<v>` lines. The bridge turns the duty into the servo pulse of a hobby
+The PC sends `SET:DUTY=<d>,U_BUS=<v>` lines. In the **esc** profile the bridge turns the duty into the servo pulse of a hobby
 ESC (default 1000 us at duty 0, 2000 us at duty 1), measures bus voltage, DC current, shaft speed and
-motor temperature, and answers every valid command with one telemetry line. It does the same job for
+motor temperature, and answers every valid command with one telemetry line. In the **dcmotor** profile the duty is the duty cycle of a 20 kHz PWM to an H-bridge board,
+the measurements come from the STM32's own ADC, the speed is estimated from the back-EMF and there is no temperature sensor (the diagram below is the esc profile; the dcmotor diagram is in "Bench v0"). It does the same job for
 the real bench that `serve_request` in `hardware/src/wire.cpp` does for the virtual one.
 
 Layout of `firmware/bench_bridge/`:
@@ -30,10 +33,11 @@ Layout of `firmware/bench_bridge/`:
 | Folder or file | What |
 |---|---|
 | `core/` | plain C99, no hardware: `proto.c` (framer, decoder, formatter), `supervisor.c` (state machine), `conv.c` (conversions, defaults), `bridge.c` (one tick of the whole bridge, used by `main.c` and by the PC simulation). Built for the PC and for the chip. The PC library is the CMake target `aether_bridge_core`, defined whenever the top level is configured. |
-| `hal/` | register level drivers for the STM32F407: clock, SysTick, UART, timers, I2C, 1-Wire, watchdog |
-| `pins.h` | every pin of the bridge, one block per signal. Nothing else names a pin. |
+| `hal/` | register level drivers for the STM32F407: clock, SysTick, UART, speed capture, watchdog, and per profile: `hal_pwm.c`, `hal_i2c.c`, `hal_onewire.c` (esc) or `hal_dcmotor.c` (dcmotor: PWM, output pins, ADC sampling) |
+| `profile.h` | the profile of the build (`BR_FW_ESC` or `BR_FW_DCMOTOR`, chosen by `build.ps1 -Profile`) and the ADC sampling constants of the DC profile |
+| `pins.h` | every pin of the bridge, one block per signal and per profile. Nothing else names a pin. |
 | `main.c`, `startup.c`, `link.ld` | 10 ms control loop, vector table, memory map |
-| `build.ps1`, `flash.ps1` | build to `%USERPROFILE%\build\aether\bridge`, flash (guarded) |
+| `build.ps1`, `flash.ps1` | build to `%USERPROFILE%\build\aether\bridge` (`-Profile dcmotor` default or `esc`, `-Driver` for the DC profile), flash (guarded) |
 | `CMakeLists.txt` | builds only the core, for the PC tests |
 
 ## 2. Protocol
@@ -115,6 +119,8 @@ clear with the next arming command. Bit 1024 is information that is **not latche
 command exceeds `duty_max` (state stays RUNNING, nothing latches), and clears with the next command within the limit. A command exactly at
 `duty_max` is not limited. The PC side stops a run on it, as on any non-zero status. Values add up: 48 means INA226 and DS18B20 both missing.
 
+In the **dcmotor** profile bit 16 (SENSOR_POWER) means the ADC failed (a time out in any conversion, or no sample in the tick); bits 8 and 32 never occur, because `temp_sensor_present` is 0 there.
+
 ## 4. State machine
 
 ```
@@ -143,10 +149,14 @@ Safety paths outside the supervisor (all in `hal/`, none of them has run):
 - A **dead man switch** in the 1 kHz SysTick interrupt writes the 1000 us pulse if the main loop has not reported in for 50 ms,
   and stops the watchdog kicks, so the chip resets. This covers a hung main loop that would otherwise leave the last pulse running until the watchdog bites.
 - Every I2C wait has a 1 ms time out. The 1-Wire conversion is spread over loop iterations (at most about 2 ms per step).
+- **dcmotor profile:** the first instruction block of `Reset_Handler` drives PA2, PB12, PB13 and PB14 low as plain outputs (motor undriven, in every driver family).
+  The pins carry the running levels and the PWM **only while the state is RUNNING**: a trip, a disarm, a link time out, the dead man switch (it drives all four low) and a watchdog reset all leave the motor undriven in the same tick,
+  without waiting for the reported output to ramp down. ADC waits time out after about 100 us and stop the sampling for good.
 
 ## 5. Configuration (the calibration knobs)
 
-All in `br_config` (`core/bridge_core.h`), defaults in `br_config_default()` (`core/conv.c`). The defaults are **conservative
+All in `br_config` (`core/bridge_core.h`), defaults in `br_config_default()` (esc profile, the table below) and `br_config_default_dcmotor()` (dcmotor profile:
+its own limits and the new knobs are in "Bench v0", `core/conv.c`). The defaults are **conservative
 guesses, not measurements**. Change them in `conv.c` and rebuild.
 
 | Field | Default | Unit | Meaning |
@@ -179,7 +189,304 @@ Not configurable by the PC. `build.ps1 -Calibration` raises `duty_max` to 1.0 an
 Simplifications with a ceiling: speed is held between edges (a stopping motor reads high until the 0.5 s time out); the INA226 runs in its
 power-on configuration (1.1 ms conversions, no averaging); the speed sensor has no stall detection; the I2C has no bus clear for a slave that holds SDA low.
 
-## 6. Pins
+## Bench v0: brushed DC motor from parts on hand
+
+**Status: NEVER EXECUTED on a board.** Everything here compiles and the logic (conversions, limits, output pin levels, tick) is
+proven on the PC by `bridge_core`. No pin, no register, no timing of this profile has ever run on the chip.
+
+The owner does not order the brushless set for the first bench. This profile (`build.ps1 -Profile dcmotor`, the default) runs a
+small brushed DC motor behind an H-bridge board and measures with the STM32's own ADC. The protocol, the supervisor, the
+status word, the tick function, the watchdog and the serial link are the same as in the brushless profile. What changes: the
+output stage (a PWM whose duty cycle is the throttle, plus three static pins), the measurements (no INA226, no DS18B20, no speed sensor),
+the speed (an estimate from the back-EMF) and the limits (5 to 6 V).
+
+### What is needed
+
+| Part | Notes |
+|---|---|
+| the STM32F407 board, ST-Link V2, USB-to-TTL adapter | as before. The adapter must be **3.3 V** logic: check it |
+| a driver board | chip not identified yet: an H-bridge of the L298N, TB6612, DRV8833 or L9110 kind. Read the print on the chip |
+| a small brushed DC motor with two wires | held in the hand or clamped, no load, no propeller, no fan |
+| 5 V from a USB power bank, or about 6 V from four AA cells | **never the PC's USB port for the motor**. Four fresh alkaline cells are about 6.0 to 6.4 V |
+| resistors | 4 x 10 kOhm (pull-downs), the two dividers (20 kOhm over 10 kOhm, twice), 2 x 10 kOhm for the 3.3 V test, the shunt |
+| capacitors up to 0.1 uF | 100 nF across the driver supply pins, 100 nF from the bus divider midpoint to ground |
+| logic analyzer, multimeter, a few jumper wires | |
+
+Nothing has to be ordered if a suitable shunt is among the resistors.
+
+**The shunt.** A low-side resistor between the driver's ground and the supply's ground. The firmware default is **1.0 ohm**
+(`shunt_ohm`), good for a motor current limit of 0.3 A (default `i_max_a`). Two things decide the value:
+
+```
+ground shift   U_shift = I_max * R_shunt            keep U_shift <= about 0.3 V (see "What the shunt does to the ground")
+heat           P = I_max^2 * R_shunt                choose parts whose rating adds up to at least 3 x P (my rule of thumb, not a datasheet value)
+resolution     one ADC count = 3.3 V / 4095 / R     0.8 mA per count at 1 ohm, 2.7 mA at 0.3 ohm
+```
+
+For a motor that draws 0.2 to 1 A at its limit:
+
+| Wanted limit I_max | R_shunt = 0.3 V / I_max | Combine from common values | P at the limit |
+|---|---|---|---|
+| 0.2 A | 1.5 ohm | 1 x 1.5 ohm, or 2 x 3.3 ohm in parallel = 1.65 ohm | 0.06 W |
+| 0.3 A | 1.0 ohm (default) | 1 x 1 ohm, or **10 x 10 ohm in parallel**, or 5 x 4.7 ohm in parallel = 0.94 ohm | 0.09 W |
+| 0.5 A | 0.6 ohm | 2 x 1.2 ohm in parallel, or 6 x 3.3 ohm in parallel = 0.55 ohm | 0.15 W |
+| 1.0 A | 0.3 ohm | 3 x 1 ohm in parallel = 0.33 ohm, or 10 x 3.3 ohm in parallel = 0.33 ohm | 0.3 W (1 W of parts in total) |
+
+N equal resistors in parallel give R / N and N times the power rating of one. Example: ten 10 ohm, 0.25 W resistors in parallel are 1.0 ohm, 2.5 W,
+and each one carries a tenth of the current. After building the shunt **measure it with the multimeter and set `shunt_ohm` to the measured value**
+(and `i_max_a` to what you want, not above 0.3 V / R). Resistor tolerance (often 5 %) is the reason.
+
+### What the shunt does to the ground
+
+```
+supply minus ----+---- MCU GND (board, adapter, ST-Link, bus and motor dividers)
+                 |
+              [R_shunt]
+                 |
+                 +---- driver GND  ----> PB1 (current: this voltage relative to the MCU GND is I * R)
+```
+
+- **The MCU ground must be on the supply side of the shunt** (the end that goes to the supply minus). Then the ADC sees +I * R on PB1, single sided, no amplifier.
+  On the other side of the shunt only the driver GND pin sits. **The driver GND must reach the supply minus only through the shunt**, never through a second wire.
+- The driver's ground is therefore **I * R above** the MCU ground. The driver's logic inputs are referenced to its own ground: a high from the MCU (3.3 V) looks
+  like 3.3 V - I * R to it, and a low (0 V) looks like **-I * R, below the driver's ground**. Most inputs tolerate only a few tenths of a volt below ground (limit from the driver
+  datasheet: check it). That is the reason for the rule I * R <= about 0.3 V at the current limit. It is also the reason for the 10 kOhm pull-downs: they go to the **driver GND**.
+- The bus voltage divider is referenced to the MCU ground and sits on the supply side: it reads the true supply voltage. The voltage across the driver and the motor is U_bus - I * R.
+- The motor terminal divider is also referenced to the MCU ground. It is sampled near the end of the off-time, when the driver coasts and the current through the shunt is about 0,
+  so the ground shift is about 0 there. While the motor is driven the same divider would read too high by I * R.
+
+### How the firmware samples (all values are guesses until seen on the board)
+
+```
+timer period 50 us (20 kHz)
+|<------------- on-time (duty x 50 us) ------------>|<----------- off-time, driver coasts ----------->|
+ update event: ADC current (PB1), then bus (PB0)                    compare 1, 6 us before the end: ADC motor terminal (PC0)
+```
+
+- One interrupt of the PWM timer (TIM5) does it. One PWM period in four is sampled (`DC_ADC_EVERY_N_PERIODS` in `profile.h`): about 50 samples per 10 ms tick, averaged by the core. The CPU load of the interrupt is about 15 % by my estimate from cycle counts, never measured.
+- **Current and bus voltage** are valid at duty 0 (the current should read about 0) and from `on_duty_min` (default 0.15, on-time 7.5 us) up. Between 0 and `on_duty_min` the on-time is
+  shorter than the two conversions: the last values are **held**. Ceiling: in that duty range the current is not measured, the limit there is only the duty itself.
+- **Back-EMF** (the motor terminal voltage) is valid up to `emf_duty_max` (default 0.70, off-time 15 us). Above it the last value is kept and `emf_valid` is 0 inside the firmware. The reported rpm then keeps its last value too.
+  The default `duty_max` of 0.5 stays below it.
+- With both driver outputs high-impedance in the off-time, the other motor terminal is clamped by a body diode one diode drop below ground, so the terminal voltage reads **EMF minus about one diode drop**.
+  `emf_offset_v` is the knob for it (default 0, find it on the bench: step 21).
+- Every ADC wait has a time out (about 100 us). One time out stops the sampling for good until reset, and the bridge sees no samples: **SENSOR_POWER (16)** and a trip after `sensor_fail_ticks`.
+
+### Speed without a sensor: an estimate
+
+```
+rpm = (U_motor_terminal / k_e) * 60 / (2 pi)          k_e in V s/rad   (also called the voltage constant)
+```
+
+**This is an ESTIMATE, not a measurement of speed.** It is only as good as `k_e`, and `k_e` is a parameter the PC model contains as well. If the same number
+is used on both sides, a model-against-bench comparison of rpm is circular: it agrees by construction. The bridge reports **rpm 0 until `ke_v_s_per_rad` is set to a non-zero value**
+(default 0.0, "not set"): no invented speed leaves the chip. There is no measured `k_e` for the owner's motor anywhere in this repo.
+
+How `k_e` can be found independently, later:
+
+1. **A real speed sensor** on PA5 (the capture input stays available in this profile: set `speed_source` to `BR_SPEED_EDGES`, with a mark or magnet and an IR or Hall sensor). Spin the motor at a steady duty, read the terminal voltage (step 21) and the edge rpm, then `k_e = U / omega` with `omega = rpm * 2 pi / 60`.
+2. **The logic analyzer and a home-made mark**: a strip of foil on the shaft and a wire that touches it once per turn closes a contact: the analyzer measures the period. Same formula.
+3. **A camera**: film a marked shaft in slow motion and count frames per turn. Same formula.
+
+Do it at two or three duty values: the points must fall on a line through the origin; an offset means the diode drop (`emf_offset_v`) or the driver's own losses.
+
+### Temperature: no sensor
+
+`temp_sensor_present` is 0 in this profile. The temperature limit and the temperature sensor failure (bits 8 and 32) are **not armed**, and the telemetry line carries a fixed value in TEMP_C:
+
+```
+BR_TEMP_NONE_C = -999.0        the line reads  TLM:U_BUS=4.95,I_DC=0.081,RPM=0.0,TEMP_C=-999.0,STATUS=0
+```
+
+The existing PC decoder (`aether::decode_ascii_telemetry`) accepts any number of digits, dots and minus signs in TEMP_C, so `-999.0` parses; it is below absolute zero (-273.15 degC), so it can never be a reading.
+**The PC program shows "--" for it.** The PC test `test_temperature_none_value` shows that the unchanged decoder accepts the line.
+
+### Driver table (how each driver family is wired to the four outputs)
+
+The firmware has four outputs: **PWM** (PA2), **DIR1** (PB12), **DIR2** (PB13), **EN** (PB14). Each of DIR1, DIR2, EN has a resting level (0 in every family) and a running level.
+The PWM pin is a plain output held low whenever the bridge is not RUNNING. **Choose the family with `build.ps1 -Driver drv8833|l9110|l298n|tb6612`.**
+All of the rows below are from my memory of the datasheets, **not re-read, to be confirmed on the board**.
+
+| Family | PWM (PA2) to | DIR1 (PB12) to, running level | DIR2 (PB13) to, running level | EN (PB14) to, running level | What "PWM low" does | Row status |
+|---|---|---|---|---|---|---|
+| DRV8833 (`drv8833`) | xIN1 | xIN2, low | not used | nSLEEP, high | both inputs low: outputs high-impedance, **coast** (fast decay) | to be confirmed on the board |
+| L9110 / L9110S (`l9110`) | A-IA | A-IB, low | not used | not used | both inputs low: outputs off, **coast** ("stop") | to be confirmed on the board |
+| L298N board (`l298n`), **ENA jumper removed** | ENA | IN1, high | IN2, low | not used | enable low: outputs off, **coast** (free running stop) | to be confirmed on the board |
+| TB6612FNG board (`tb6612`), coast style | AIN1 | AIN2, low | PWMA, high | STBY, high | AIN1 = AIN2 = low with PWMA high: outputs off, **coast** ("stop") | to be confirmed on the board |
+
+Why "coast" matters: **the back-EMF can only be read while the driver lets the motor coast.** With a brake in the off-time the motor terminals are shorted and the terminal voltage is about 0.
+
+- **L298N with the ENA jumper left on**: EN is always high. PWM on IN1 with IN2 low then gives IN1 = IN2 = low with enable high, which the datasheet calls a fast motor stop: a **brake**. There is no preset for that; remove the jumper.
+- **TB6612 with PWM on the PWMA pin** and AIN1 high, AIN2 low (the usual wiring): PWM low gives a **short brake**. Use the coast style of the table instead (PWM on AIN1).
+- **DRV8833 / L9110**: PWM on one input, the other input held low. The PWM pin is always the one that makes OUT1 high when forward.
+- Add a **10 kOhm pull-down from every driver input to the driver GND**: at power-up and during a reset the STM32 pins float and the drivers must stay undriven. The firmware drives all four pins low as the first thing after reset (and again on every trip, disarm, time out and after a watchdog reset).
+- A motor driver board may have its own logic supply selector or regulator (L298N boards: a 5 V regulator that needs about 7 V in, a jumper to disable it). With 5 V or 6 V supply, disable the board's regulator and feed the logic from the supply instead, if the board allows it (check the board's own marking).
+- Voltage drop of the driver: a bipolar bridge (L298N) drops about 2 V per side (my memory): on 5 V the motor may get only about 2 V. MOSFET bridges (TB6612, DRV8833) drop little.
+- The motor terminal divider (PC0) goes to **OUT1**, the output that is high in the forward direction (xOUT1, AO1, OUT1). Then the back-EMF of a motor turning forward is positive at that terminal.
+
+### Wiring
+
+Pin numbers are the ones of `pins.h`. **Every pin is confirmed electrically on the board** (steps 6 to 13), never by the printed labels: the labels of this board are unreliable.
+The LQFP100 pin number is given as a help for a continuity check with the multimeter (from memory of the datasheet: verify).
+
+| Signal | MCU pin (LQFP100 no.) | Connects to |
+|---|---|---|
+| PWM to the driver | PA2 (25), TIM5_CH3 AF2 | driver PWM input per the driver table, plus 10 kOhm to driver GND |
+| DIR1 | PB12 (51) | per the driver table, plus 10 kOhm to driver GND |
+| DIR2 | PB13 (52) | per the driver table, plus 10 kOhm to driver GND |
+| EN | PB14 (53) | per the driver table, plus 10 kOhm to driver GND |
+| Bus voltage | PB0 (35), ADC channel 8 | midpoint of 20 kOhm (to supply plus) over 10 kOhm (to MCU GND). 100 nF from the midpoint to MCU GND |
+| Motor current | PB1 (36), ADC channel 9 | the driver-GND end of the shunt (I * R above the MCU GND) |
+| Motor terminal voltage | PC0 (15), ADC channel 10 | midpoint of 20 kOhm (to OUT1) over 10 kOhm (to MCU GND). No capacitor here |
+| Serial TX | PB10 (47) | RX of the USB-to-TTL adapter |
+| Serial RX | PB11 (48) | TX of the USB-to-TTL adapter |
+| Status LED (optional) | PA6 (31) | external LED with 1 kOhm to GND |
+| Speed sensor (optional, not on hand) | PA5 (30), TIM2_CH1 AF1 | sensor output. Set `speed_source = BR_SPEED_EDGES` |
+| MCU GND | GND | supply minus, shunt (supply side), adapter GND, both dividers |
+| Driver GND | | the other end of the shunt only |
+
+The ADC channel numbers and the alternate function numbers are from memory (verify against RM0090 and the datasheet). The 3.3 V of the board is the ADC reference (VDDA): measure it
+with the multimeter and set `vref_v` if it is not 3.300.
+
+```
+ supply +  ----+---------------------------------------+---------------------------+
+ (5 V bank     |                                       |                           |
+  or 4 x AA) [20k]                                  driver VM                      |
+               |                                  +----+---------------------+     |
+               +----> PB0 (bus voltage)           |  DRIVER BOARD            |  [100 nF across VM/GND]
+               |                                  |                          |
+ [100 nF]    [10k]           PA2  -------[10k to driver GND]----> PWM input   |
+               |             PB12 -------[10k to driver GND]----> DIR1 input  |
+ supply - --+--+             PB13 -------[10k to driver GND]----> DIR2 input  |
+ = MCU GND  |                PB14 -------[10k to driver GND]----> EN input    |
+            |                                                                |
+            |                                    OUT1 --+----------+         |
+            |                                           |          |         |
+            |                                           |        ( M )       |
+            |                                           |          |         |
+            |                                    OUT2 --+----------+         |
+            |                                                                |
+            |                                   driver GND                   |
+            |                                  +----+-----------------------+
+            |                                       |
+            |                                       +----> PB1 (current: the voltage over the shunt)
+            |                                       |
+            +-----------[ R_shunt, 1 ohm ]----------+
+
+  motor terminal voltage:   OUT1 --[20k]--+--> PC0 (back-EMF)
+                                          |
+                                        [10k]
+                                          |
+                                       MCU GND
+  MCU GND also goes to: adapter GND, ST-Link GND. The MCU is powered from the USB-C cable, not from the supply.
+```
+
+Full scale of the dividers: 3.3 V x 3 = 9.9 V, so the over-voltage limit of 7.5 V can be seen. The source resistance of a 20k/10k divider is 6.7 kOhm; the sample times are chosen for that
+(`profile.h`: guessed, to be checked on the board).
+
+### Limits for a 5 V or 6 V bench (defaults of `br_config_default_dcmotor`)
+
+**All of these are guesses to be tuned, not measurements.**
+
+| Knob | DC default | Unit | Why |
+|---|---|---|---|
+| `i_max_a` | 0.3 | A | I * R_shunt = 0.3 V at the limit (ground shift rule). A small toy motor runs free at roughly 0.1 to 0.3 A (my estimate). Raise it only together with a smaller shunt |
+| `v_max_v` | 7.5 | V | fresh 4 x AA is about 6.4 V; a USB power bank 5.0 to 5.3 V; the divider can see up to 9.9 V |
+| `v_min_v` | 4.0 | V | only while a throttle is applied; a loaded power bank or tired cells sag to about 4.5 V |
+| `rpm_max` | 20000 | rpm | a guess for a small motor; only meaningful once `ke_v_s_per_rad` is set |
+| `duty_max` | 0.50 | duty | first runs at half of the supply voltage at most |
+| `rise_step` | 0.005 | duty per tick | 0 to 0.5 in 1 s |
+| `fall_step` | 0.010 | duty per tick | 0.5 to 0 in 0.5 s |
+| `fall_step_trip` | 0.050 | duty per tick | **the DC output is undriven at the same tick on a trip, a disarm or a time out**: the ramp only paces the reported output (a brushed motor with a coasting driver has no regeneration problem like an ESC) |
+| `pwm_hz` | 20000 | Hz | 50 us period. Lower it if the driver heats or if the off-time is too short to sample |
+| `shunt_ohm` | 1.0 | ohm | measure the real resistor and set it |
+| `vref_v` | 3.3 | V | measure the 3V3 pin |
+| `bus_divider`, `emf_divider` | 3.0, 3.0 | ratio | (R1 + R2) / R2 of each divider: set the measured ratio |
+| `bus_offset_v`, `i_offset_v`, `emf_offset_v` | 0, 0, 0 | V | zero corrections: the current offset is the ADC voltage at 0 A, the EMF offset is added after the divider (diode drop) |
+| `emf_duty_max` | 0.70 | duty | above it the back-EMF is held and flagged invalid |
+| `on_duty_min` | 0.15 | duty | below it (and above 0) the current and bus voltage are held |
+| `ke_v_s_per_rad` | 0.0 (not set) | V s/rad | rpm reads 0 until set |
+| `speed_source` | back-EMF | | `BR_SPEED_NONE`, `BR_SPEED_EDGES`, `BR_SPEED_BACKEMF` |
+| `temp_sensor_present` | 0 | | 1 only with a DS18B20 |
+| `i_report_scaled` | 0 | | 0: I_DC is the motor current in the on-time. 1: duty times that (the DC bus average, what the PC model predicts) |
+
+All the other knobs (`cmd_timeout_ms` 500, `arm_hold_ms` 1000, `sensor_fail_ticks` 3) are as in the brushless table.
+Knobs are changed in `br_config_default_dcmotor()` (`core/conv.c`) and rebuilt.
+
+### Bring-up checklist, bench v0
+
+**Every step from 2 on has NEVER BEEN EXECUTED.** One physical action per step, one thing to observe. Stop at the first step that does not match.
+Rules of the owner: low voltage only (here under 7.5 V); motor clamped or held, no propeller, brake or fan load; never leave a charged battery unattended.
+The supply (power bank or AA cells) stays **disconnected** until step 17. Pins are confirmed by what they do in the steps below; if a step shows nothing, move the wire to the
+next candidate hole, note which hole it was, and change `pins.h`.
+
+**1. Build, on the PC.** Run `powershell -ExecutionPolicy Bypass -File firmware\bench_bridge\build.ps1` (add `-Driver l298n`, `tb6612` or `l9110` if the driver chip says so).
+Observe: `vector table check: ok` and no warning line. (Executed on the PC: compile only.)
+
+**2. Flash.** Board on USB-C, ST-Link on PA13 and PA14, nothing else connected. Run `flash.ps1 -IUnderstandThisFlashesTheBoard`. Observe: the programmer reports a successful download and verify. If not: SWD wiring or power.
+
+**3. Check the adapter level.** Multimeter between the adapter's TX pin and its GND, adapter plugged into the PC. Observe: about 3.3 V. If it reads 5 V: do not connect it to the board; use a 3.3 V adapter or a level shifter.
+
+**4. Connect the serial link.** Adapter TX to PB11, adapter RX to PB10, adapter GND to the board GND. Open a terminal at 115200 8N1, line ending LF, send `SET:DUTY=0.0000,U_BUS=5.00`.
+Observe: one line comes back, starting `TLM:U_BUS=` and containing `TEMP_C=-999.0` (the no-sensor value). The other numbers and STATUS may be random now: the ADC inputs float.
+If nothing comes back: swap TX and RX, check GND, check the baud rate on the analyzer (PB10 shows the real bit time).
+
+**5. Send garbage.** Send `hello` and a newline. Observe: no answer.
+
+**6. Rest levels.** Logic analyzer channels on PA2, PB12, PB13, PB14, trigger on any edge, then press the board's reset button. Observe: all four lines flat low, no pulses.
+If one is not low: that hole is not the pin (or the board pulls it up): find the right hole.
+
+**7. Tie the current input to ground.** Jumper from PB1 to GND. Send `SET:DUTY=0.0000,U_BUS=5.00`. Observe: `I_DC=0.000` (a few mA of offset at most; more means the `i_offset_v` knob or a wrong pin).
+
+**8. Tie the back-EMF input to ground.** Jumper from PC0 to GND. Send the same line. Observe: `RPM=0.0`, whatever happens (it is 0 anyway until `k_e` is set).
+
+**9. Known voltage on the bus input.** Two 10 kOhm resistors in series between 3V3 and GND; their midpoint (1.65 V) to PB0. Send the line. Observe: `U_BUS` about **4.95** (1.65 V x 3, computed). A different value that is steady
+means `vref_v` or the divider knob; a reading that wanders means a wrong pin.
+
+**10. Arm.** With the three test wires still on, send `SET:DUTY=0.0000,U_BUS=5.00` every 100 ms for 2 s (AETHER Studio's bench connection, or a terminal macro). Observe: STATUS stays **0**, the LED (if wired) blinks medium then stays on, and PB14 goes high after about 1 s (the arming hold) with the DRV8833 build.
+If STATUS is not 0: read it with the table in section 3 of this document. Overcurrent (1) means PB1 is not at ground.
+
+**11. First PWM.** Analyzer still on PA2, send duty 0.2 about every 100 ms for 2 s. Observe on PA2: a pulse train of **50 us period** and a high time of **10 us** (duty 0.2), reached after about 0.4 s (the rise limit: 0.005 per 10 ms tick).
+If the pin stays low: not the PWM pin, or the state is not RUNNING (read STATUS).
+
+**12. Stop the commands.** Stop sending. Observe: after about 0.5 s the PWM on PA2 stops and the line is low, and PB14 is low again.
+
+**13. The cap.** Send duty 0.9 about every 100 ms. Observe: PWM stops growing at a high time of **25 us** (duty 0.5, the `duty_max`), and STATUS is **1024** (the commanded duty is above the limit). Stop sending.
+
+**14. Remove the test wires.** Take the jumpers and the 3V3 divider off PB1, PC0 and PB0. Observe: the multimeter between the PB1 hole and GND shows an open circuit (same for PC0 and PB0).
+
+**15. Build the shunt and the ground.** Solder or twist the shunt. Multimeter on resistance between the two ends of the shunt. Observe: the value you wanted (1.0 ohm for 0.3 A). Write the measured value into `shunt_ohm`.
+Then wire: MCU GND to the supply-minus end, **driver GND to the other end only**. Observe with the multimeter on resistance: driver GND to MCU GND reads the same resistance as the shunt (so there is no second path).
+
+**16. Dividers and shunt tap.** Wire the bus divider (PB0), the motor divider to **OUT1** (PC0), and PB1 to the driver-GND end of the shunt. Driver inputs and 10 kOhm pull-downs wired as in the driver table. **Motor not connected. Supply not connected.**
+Observe: send the line: `U_BUS=0.00`, `I_DC=0.000`.
+
+**17. Connect the supply.** Power bank (or AA cells) to the driver's supply pins and the bus divider; the motor is still not connected. Observe: `U_BUS` agrees with the multimeter on the supply within about 0.1 V (else adjust `bus_divider`, `vref_v`). (A power bank may switch itself off at a very small load; if `U_BUS` falls to 0 after a few seconds, that is the bank, not the firmware.)
+Also observe `I_DC` about 0.000: the driver idle current over the shunt (if it reads a steady value, set `i_offset_v` to that voltage over the shunt).
+
+**18. Arm with the driver connected, motor off.** Arm as in step 10, then duty 0.2. Observe on the OUT1 pin with the analyzer (its input accepts 5 V logic; check): PWM at 20 kHz, 20 % high.
+If OUT1 shows no pulses: wrong driver family (`-Driver`), wrong wiring in the driver table, or the board has a jumper (L298N ENA).
+
+**19. Connect the motor.** Supply off (power bank unplugged). Connect the motor to OUT1 and OUT2, hold the motor in your hand (clamped is better), nothing on the shaft. Observe: nothing, check that nothing is touching the shaft.
+
+**20. First movement at the lowest duty.** Plug the supply in. Arm, send duty 0.05, then raise by 0.02 about every 5 s. Observe: the shaft starts to turn at some duty; **write that duty down**. `I_DC` is positive and below 0.3 A, STATUS 0.
+Stop at once (unplug the supply) for: any STATUS you did not expect, a smell, noise, the driver chip hot to the touch.
+
+**21. Read the motor terminal voltage.** Set `ke_v_s_per_rad` to **0.95493** in `br_config_default_dcmotor()`, rebuild, flash, and turn the motor by hand with the driver undriven (no commands). Observe: `RPM` is **10 times the motor terminal voltage in volts**
+(0.95493 makes `rpm = 10 x U`), so a reading of 25.0 is 2.5 V. Compare with a multimeter across the motor terminals while turning it: the difference is about one diode drop (the `emf_offset_v` knob). This is a measurement aid. Put the real `k_e` back afterwards (0 until it is found).
+
+**22. Stop test.** Run at duty 0.1, then unplug the serial adapter. Observe: after 0.5 s the motor is undriven and coasts. Then (adapter back, same duty) press the board's reset button: the motor is undriven at once and stays so until you arm again.
+
+**23. First shadow run.** In AETHER Studio, a short profile at low duty (at most 0.3, tick `dt` below 0.5 s). Observe: the bench traces move, STATUS stays 0; the run stops on any non-zero status. Treat the first run as a test of the link, not as a measurement:
+the rpm is an estimate with an unset `k_e`, I_DC is the motor current in the on-time (not the bus average), and TEMP_C reads `-999.0`.
+
+---
+
+# Brushless profile (esc)
+
+The rest of this document is about the **esc** profile (`build.ps1 -Profile esc`), except section 10.
+
+## 6. Pins (esc profile)
 
 All in `pins.h`. **Every pin is to be confirmed electrically**: the header labels of this board are unreliable.
 Avoided: PA13 and PA14 (SWD), PA11 and PA12 (USB), PA8, PA3 and PA10 (circuit of the Takt project), PB3, PB4 and PA15 (JTAG).
@@ -218,19 +525,20 @@ $b = "$env:USERPROFILE\build\aether\bridge-host"
 `bridge_core` (`tests/cpp/test_bridge.cpp`) checks: the C decoder against `aether::decode_ascii_command` on tens of thousands of lines (accept, reject, values);
 the C formatter byte for byte against `aether::encode_ascii_telemetry`, parsed back by `decode_ascii_telemetry`; the framer with garbage, over-long lines,
 single byte chunks, two commands in one chunk and CR LF; every supervisor rule as a time-stepped scenario; a randomized run of 1.2 million
-supervisor steps with invariants after every step (including: the output never exceeds `duty_max`, and bit 1024 is set exactly when RUNNING with a command above `duty_max`); the whole bridge path (`br_bridge_*`, the code `main.c` runs) with bytes in, answers parsed by the C++ library, and a randomized run through it; the conversions against hand-computed values. It prints its check count. It proves the core only.
+supervisor steps with invariants after every step (including: the output never exceeds `duty_max`, and bit 1024 is set exactly when RUNNING with a command above `duty_max`); the whole bridge path (`br_bridge_*`, the code `main.c` runs) with bytes in, answers parsed by the C++ library, and a randomized run through it; the conversions against hand-computed values; for the DC profile the ADC conversions, the back-EMF validity rules, rpm 0 while `k_e` is unset, the no-sensor temperature line against the C++ decoder, and a randomized run in which the four output pins must be undriven whenever the state is not RUNNING. It prints its check count. It proves the core only.
 
 Firmware (needs the ARM compiler of STM32CubeIDE, found by a glob, or one on PATH):
 
 ```
-powershell -ExecutionPolicy Bypass -File firmware\bench_bridge\build.ps1
+powershell -ExecutionPolicy Bypass -File firmware\bench_bridge\build.ps1                  (dcmotor, the default; -Driver drv8833|l9110|l298n|tb6612)
+powershell -ExecutionPolicy Bypass -File firmware\bench_bridge\build.ps1 -Profile esc
 ```
 
-It writes `bench_bridge.elf`, `.bin` and `.map` to `%USERPROFILE%\build\aether\bridge`, prints the sizes, checks the vector table
+It writes `bench_bridge_<profile>.elf`, `.bin` and `.map` to `%USERPROFILE%\build\aether\bridge`, prints the sizes, checks the vector table
 (initial stack pointer inside RAM, reset handler odd and inside flash) and fails on any compiler warning. It does not flash.
 The build is soft float (`-mfloat-abi=soft`), the FPU is not enabled anywhere, `-Os`, no C library.
 
-## 8. Bring-up checklist
+## 8. Bring-up checklist (esc profile)
 
 **Nothing below the first step has ever been executed.** Do the steps in this order; stop at the first one that does not match.
 The ESC supply (DC switch) stays **off** until step 7.
@@ -240,11 +548,11 @@ The ESC supply (DC switch) stays **off** until step 7.
 | 1 | Build | yes, on the PC (compile and size only) |
 | 2 to 9 | everything on the board | **NEVER EXECUTED** |
 
-**1. Build (PC).** Run `build.ps1` and the CTest command above. Observe: zero warnings, a size line, `vector table check: ok`, `bridge_core` passes.
+**1. Build (PC).** Run `build.ps1 -Profile esc` and the CTest command above. Observe: zero warnings, a size line, `vector table check: ok`, `bridge_core` passes.
 If not: the compiler was not found (install path of STM32CubeIDE changed) or the tree is not the one this document describes.
 
 **2. Flash. NEVER EXECUTED.** Board on USB-C, ST-Link V2 on PA13 and PA14, nothing else connected: no ESC, no sensor, no adapter.
-Run `flash.ps1 -IUnderstandThisFlashesTheBoard`. It uses `STM32_Programmer_CLI.exe -c port=SWD freq=100 mode=HOTPLUG -halt -w <bin> 0x08000000 -v -rst`, the command known to work on this board.
+Run `flash.ps1 -IUnderstandThisFlashesTheBoard -Profile esc`. It uses `STM32_Programmer_CLI.exe -c port=SWD freq=100 mode=HOTPLUG -halt -w <bin> 0x08000000 -v -rst`, the command known to work on this board.
 Observe: the programmer reports a successful download and verify; the status LED (if wired on PA6) blinks slowly.
 If not: no connection means wiring, power or the SWD pins; a verify error means flash content differs: do not continue.
 
@@ -290,7 +598,7 @@ If not: no connection means wiring, power or the SWD pins; a verify error means 
 **8. ESC throttle calibration. NEVER EXECUTED.** The ESC (Hobbywing Skywalker V2) ships with a 1100 to 1940 us range and must be calibrated
 (manual: throttle at the top before power-up, two short beeps, throttle to the bottom within 5 s, one long beep). The bridge caps the duty at 0.30,
 so this step needs the **calibration build**:
-- `build.ps1 -Calibration` writes `bench_bridge_calibration.bin` (hard maximum duty 1.0, undervoltage limit 0, because the ESC is powered after the high pulse has started). Flash it with `flash.ps1 -IUnderstandThisFlashesTheBoard -Bin %USERPROFILE%\build\aether\bridge\bench_bridge_calibration.bin`. **Use it only for this step**, then flash the normal build again.
+- `build.ps1 -Profile esc -Calibration` writes `bench_bridge_esc_calibration.bin` (hard maximum duty 1.0, undervoltage limit 0, because the ESC is powered after the high pulse has started). Flash it with `flash.ps1 -IUnderstandThisFlashesTheBoard -Bin %USERPROFILE%\build\aether\bridge\bench_bridge_esc_calibration.bin`. **Use it only for this step**, then flash the normal build again.
 - DC switch open. Arm (duty 0 for 1 s), then duty 1.0: the bridge ramps to 2000 us in about 2 s. Close the DC switch with the supply at the safest setting (limit 1 A): the ESC must give two short beeps. Immediately send duty 0: the pulse falls to 1000 us in about 1 s; the ESC must give one long beep. Open the DC switch.
 - Flash the normal build. The calibrated range now matches `pulse_min_us` 1000 and `pulse_max_us` 2000. If you calibrate to another range, set those two knobs to it.
 - If the ESC does not beep as described, open the DC switch and stop. Never do this with a propeller or a loose motor.
@@ -311,6 +619,9 @@ so this step needs the **calibration build**:
   for two bytes, the INA226 manufacturer id 0x5449, the 1-Wire slot times).
 - The timing of the 1-Wire bit banging, the I2C at 100 kHz, the UART baud rate error of the HSI and the real duration of one control tick have never been measured. `dbg_max_tick_us` (a variable for the debugger) holds the longest tick.
 - The default limits are guesses, not calibrated values. The ESC behaviour (regeneration, start threshold, signal logic level at 3.3 V) is not known.
+- **DC motor profile (never run):** the ADC register offsets are those of `Takt/stm32/build.py`, which ran on this board, but the ADC channel numbers of PB0 (8), PB1 (9) and PC0 (10), the sample time codes (15 and 28 cycles), the ADC clock divider
+  (`ADC_CCR` bits 17:16), the TIM5 update and compare-1 interrupts and the interrupt number 50 are from memory: **verify against RM0090**. The sampling instants (start of the period, 6 us before its end),
+  the interrupt load, the settling of the motor terminal in the off-time, the driver table rows and the diode drop at the motor terminal are all unmeasured. The back-EMF speed is an estimate that depends on `k_e`, which is not known.
 - The Qt program has not been tried against the bridge.
 
 ## 10. Running the bridge logic on the PC (for code in the Qt app)
@@ -346,8 +657,7 @@ for (;;) {                                           // one pass = one control t
     // 4. the answers: one line per valid command since the last tick (at most BR_MAX_PENDING = 8)
     char line[BR_TLM_MAX];
     size_t n;
-    while ((n = br_bridge_reply(&b, line, sizeof line)) > 0) send_to_pc(line, n);   // "TLM:U_BUS=...
-", not zero terminated
+    while ((n = br_bridge_reply(&b, line, sizeof line)) > 0) send_to_pc(line, n);   // "TLM:U_BUS=...<newline>", not zero terminated
 
     // 5. the outputs: b.sup.out (applied duty 0..cfg.duty_max), b.pulse_ticks (ESC pulse in 1/16 us),
     //    b.sup.state (BR_DISARMED, BR_ARMING, BR_RUNNING, BR_TRIPPED), b.sup.status (the STATUS word)
@@ -358,3 +668,36 @@ Notes for the caller: the first command after power-up must be duty exactly 0, r
 a command older than `b.cfg.cmd_timeout_ms` (500 ms) disarms it; a command above `b.cfg.duty_max` is held there and reported with status bit 1024;
 `b.rx.n_bad`, `b.rx.n_overflow` and `b.reply_dropped` count what was refused. Without sensor input the bridge sits in TRIPPED, as it would on the real board.
 An example of this sequence with checks is the `Sim` struct in `tests/cpp/test_bridge.cpp`.
+
+### The DC motor profile on the PC
+
+Same calls, three differences: the profile is chosen at init, the tick takes the ADC sums instead of `br_inputs`, and the outputs are the PWM compare value and the four pin levels.
+
+```cpp
+br_bridge b;
+br_bridge_init_profile(&b, 0, 16.0, BR_PROFILE_DCMOTOR);   // br_config_default_dcmotor(): temp sensor off, back-EMF speed, 5 to 6 V limits
+br_dc_driver_preset(&b.cfg, BR_DRV_DRV8833);               // optional: BR_DRV_L9110, BR_DRV_L298N, BR_DRV_TB6612
+// optional knobs: b.cfg.ke_v_s_per_rad (0 = not set, rpm reads 0), b.cfg.shunt_ohm, b.cfg.bus_divider, b.cfg.emf_divider, b.cfg.vref_v, ...
+
+br_bridge_feed(&b, byte, now_ms);                           // as before
+br_adc_raw raw{};                                           // what the ADC interrupt summed in the last 10 ms
+raw.n_on  = 50;  raw.sum_bus = 50 * bus_counts;  raw.sum_cur = 50 * current_counts;    // 12 bit counts, 0..4095
+raw.n_off = 50;  raw.sum_emf = 50 * motor_terminal_counts;
+raw.faults = 0;                                             // 1 simulates an ADC time out
+now_ms += 10;
+br_bridge_tick_dc(&b, now_ms, &raw, /*edge_rpm*/ 0.0);      // converts, applies the validity rules, then runs br_bridge_tick
+while ((n = br_bridge_reply(&b, line, sizeof line)) > 0) send_to_pc(line, n);
+
+// outputs: b.sup.out (applied duty), b.pwm_compare (of br_pwm_period_ticks(&b.cfg) = 800 ticks at 20 kHz),
+//          b.dc.pwm_active, b.dc.dir1, b.dc.dir2, b.dc.en (pin levels: all 0 unless the state is RUNNING),
+//          b.emf_v and b.emf_valid (the back-EMF the speed comes from, and whether it was measured in this tick)
+```
+
+What the PC program needs to know with this profile:
+
+- **TEMP_C is `-999.0` (`BR_TEMP_NONE_C`) on a bench without a temperature sensor.** Show "--" and leave it out of every comparison and plot. The status bits 8 and 32 never occur there.
+- **RPM is an estimate** from the back-EMF and `k_e`, and **0 until `k_e` is set**. A model-against-bench rpm comparison that uses the same `k_e` on both sides is circular. When the output duty is above `emf_duty_max` (0.70; above the default `duty_max` of 0.5, so not reached by default) the rpm keeps its last value.
+- **I_DC is the motor current in the on-time** (`i_report_scaled` 0), not the DC bus average the virtual bench predicts (duty times the motor current). Set `i_report_scaled` to 1 in the firmware configuration to report the average.
+- **U_BUS is the supply voltage measured at the supply side of the shunt**; it is not the `U_BUS=` value the PC puts in the command.
+- The default `duty_max` is 0.50: a command above it is held and reported with status bit 1024, which stops a run. The first command must be duty 0, repeated for 1 s, before the bridge follows a higher duty.
+- The DC motor is not the PMSM and inverter of the AETHER model; the virtual bench has its own `k_e` and phase resistance (`hardware/include/aether/emulator.hpp`). How to compare a brushed motor with that model is a modelling decision I did not make.

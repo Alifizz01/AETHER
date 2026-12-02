@@ -5,10 +5,13 @@
  * the watchdog. All decisions are in core/ (br_bridge_*, the same code the PC tests run); this file only
  * moves data between the hardware and that code.
  *
+ * Two profiles (profile.h): ESC (brushless, INA226, DS18B20) and DC motor (H-bridge board, own ADC). The tick is the same.
+ *
  * NOT RUN ON THE CHIP. It builds, that is all that is known. */
 #include "core/bridge_core.h"
 #include "hal/hal.h"
 #include "pins.h"
+#include "profile.h"
 
 #define CONTROL_PERIOD_MS 10u
 #define INA226_REG_SHUNT  0x01u
@@ -24,18 +27,30 @@ static br_bridge bridge;
 int main(void) {
     hal_init();
 
-    br_bridge_init(&bridge, hal_reset_was_watchdog() ? BR_ST_WDG_RESET : 0u, (double)ESC_TICKS_PER_US);
+    const uint32_t boot_bits = hal_reset_was_watchdog() ? BR_ST_WDG_RESET : 0u;
+#if BR_FW_PROFILE == BR_FW_ESC
+    br_bridge_init(&bridge, boot_bits, (double)ESC_TICKS_PER_US);
     esc_pwm_set(bridge.pulse_ticks);
-    uart_init();
-    speed_capture_init();
     i2c_init();
     ow_init();
+#else
+    br_bridge_init_profile(&bridge, boot_bits, (double)ESC_TICKS_PER_US, BR_PROFILE_DCMOTOR);
+    br_dc_driver_preset(&bridge.cfg, BR_FW_DC_DRIVER);
+    br_dc_outputs(&bridge.cfg, 0, &bridge.dc);
+    dc_init(br_pwm_period_ticks(&bridge.cfg));
+    dc_set(0, 0, bridge.dc.dir1, bridge.dc.dir2, bridge.dc.en);
+#endif
+    uart_init();
+    speed_capture_init();
 
-    uint32_t led_count = 0, ina_checks = 0, ina_id_bad = 0;
+    uint32_t led_count = 0;
+#if BR_FW_PROFILE == BR_FW_ESC
+    uint32_t ina_checks = 0, ina_id_bad = 0;
+#endif
 
     hal_wdg_start();
     uint32_t next_tick = hal_millis() + CONTROL_PERIOD_MS;
-    esc_deadman_arm(hal_millis());
+    out_deadman_arm(hal_millis());
 
     for (;;) {
         /* serial bytes are taken as they come so that the receive ring never fills */
@@ -52,11 +67,13 @@ int main(void) {
         }
         next_tick += CONTROL_PERIOD_MS;
 
-        br_inputs in = {0, 0.0, 0.0, 0, 0.0, 0.0};
-
-        /* 1. speed: all edges since the last tick, then the rpm now (edges first, so now is never older than an edge) */
+        /* 1. speed edges: all edges since the last tick, then the rpm now (edges first, so now is never older than an edge) */
         for (uint32_t ts; speed_capture_pop(&ts);) br_speed_edge(&bridge.spd, &bridge.cfg, ts);
-        in.rpm = br_speed_rpm(&bridge.spd, &bridge.cfg, speed_capture_now());
+        const double edge_rpm = br_speed_rpm(&bridge.spd, &bridge.cfg, speed_capture_now());
+
+#if BR_FW_PROFILE == BR_FW_ESC
+        br_inputs in = {0, 0.0, 0.0, 0, 0.0, 0.0};
+        in.rpm = edge_rpm;
 
         /* 2. INA226 shunt and bus voltage; a wrong manufacturer id counts as a failure (checked once a second) */
         uint16_t raw_shunt = 0, raw_bus = 0, id = 0;
@@ -85,6 +102,15 @@ int main(void) {
         /* 4. the bridge tick, then the pulse: the only path to the ESC */
         br_bridge_tick(&bridge, now, &in);
         esc_pwm_set(bridge.pulse_ticks);
+#else
+        /* 2. the ADC sums of the last 10 ms (taken in the PWM interrupt), the bridge tick, then the pins: the only path to the driver */
+        hal_adc_acc acc;
+        dc_collect(&acc);
+        const br_adc_raw raw = {acc.n_on, acc.sum_bus, acc.sum_cur, acc.n_off, acc.sum_emf, acc.faults};
+        if (acc.faults) dbg_ina_errors++;
+        br_bridge_tick_dc(&bridge, now, &raw, edge_rpm);
+        dc_set(bridge.dc.pwm_active, bridge.pwm_compare, bridge.dc.dir1, bridge.dc.dir2, bridge.dc.en);
+#endif
 
         /* 5. one telemetry line per valid command */
         char line[BR_TLM_MAX];
@@ -105,7 +131,7 @@ int main(void) {
         const uint32_t us = (hal_cycles() - t0) / (HAL_CPU_HZ / 1000000u);
         if (us > dbg_max_tick_us) dbg_max_tick_us = us;
         if (bridge.sup.out >= 0.0 && bridge.sup.out <= bridge.cfg.duty_max) {
-            esc_heartbeat(hal_millis());
+            out_heartbeat(hal_millis());
             hal_wdg_kick();
         }
     }

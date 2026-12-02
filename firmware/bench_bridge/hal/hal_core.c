@@ -6,7 +6,7 @@ static volatile uint32_t g_ms;
 
 void SysTick_Handler(void) {
     g_ms++;
-    esc_deadman_tick(g_ms);
+    out_deadman_tick(g_ms);
 }
 
 uint32_t hal_millis(void) { return g_ms; }
@@ -60,5 +60,5 @@ void hal_wdg_start(void) {
 }
 
 void hal_wdg_kick(void) {
-    if (!esc_deadman_fired()) IWDG_KR = 0xAAAA;
+    if (!out_deadman_fired()) IWDG_KR = 0xAAAA;
 }

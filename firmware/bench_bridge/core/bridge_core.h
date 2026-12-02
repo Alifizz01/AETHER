@@ -66,9 +66,49 @@ typedef struct {
     double   speed_timeout_s;      /* s, no edge for this long reads 0 rpm */
     double   speed_filter_alpha;   /* 0..1, weight of a new speed sample in the low-pass filter (1 = no filter) */
     double   speed_glitch_rpm;     /* rpm, an edge that would mean a faster speed is ignored as noise */
+    /* profile: what is connected. The ESC profile ignores the fields below except temp_sensor_present and speed_source. */
+    int      profile;              /* BR_PROFILE_ESC or BR_PROFILE_DCMOTOR */
+    int      temp_sensor_present;  /* 1: DS18B20 on the bench, temperature trip and sensor failure armed. 0: neither armed, telemetry carries BR_TEMP_NONE_C */
+    int      speed_source;         /* BR_SPEED_NONE, BR_SPEED_EDGES (capture input) or BR_SPEED_BACKEMF (estimate from the motor voltage) */
+    /* DC motor bench: the STM32's own ADC, conversions of core/conv.c */
+    double   ke_v_s_per_rad;       /* V s/rad, back-EMF constant of the motor. 0 = not set: rpm from the back-EMF reads 0. NOT a measured value anywhere in this repo */
+    double   vref_v;               /* V, ADC reference (VDDA). 3.3 is nominal: measure the 3V3 pin and set it */
+    double   bus_divider;          /* ratio U_bus / U_adc of the bus voltage divider, (R1 + R2) / R2 */
+    double   bus_offset_v;         /* V at the ADC pin that reads as 0 V bus */
+    double   i_offset_v;           /* V at the ADC pin that reads as 0 A (the shunt drop at zero current) */
+    double   emf_divider;          /* ratio U_motor / U_adc of the motor terminal divider */
+    double   emf_offset_v;         /* V added to the motor terminal voltage. With both driver outputs high-Z the other terminal sits one diode drop below ground: add that drop here after calibrating */
+    double   emf_duty_max;         /* duty above which the off-time is too short to sample the back-EMF: it then keeps its last value, flagged invalid */
+    double   on_duty_min;          /* duty (above 0) below which the on-time is too short to sample the current: the last values are held */
+    double   pwm_hz;               /* Hz, PWM frequency of the DC motor output */
+    int      i_report_scaled;      /* 0: I_DC of the telemetry is the motor current in the on-time. 1: duty times that, the DC bus average the PC model predicts */
+    uint32_t dir1_rest, dir1_run;  /* level (0 or 1) of the first direction output when undriven / while RUNNING */
+    uint32_t dir2_rest, dir2_run;  /* same for the second direction output */
+    uint32_t en_rest, en_run;      /* same for the enable or standby output */
 } br_config;
 
+#define BR_PROFILE_ESC      0
+#define BR_PROFILE_DCMOTOR  1
+#define BR_SPEED_NONE       0
+#define BR_SPEED_EDGES      1
+#define BR_SPEED_BACKEMF    2
+
+/* The value written as TEMP_C when the bench has no temperature sensor. The PC decoder accepts it (it takes
+ * any number made of digits, dot and minus) and it is below absolute zero, so it can never be a reading.
+ * The PC program shows "--" for it. */
+#define BR_TEMP_NONE_C   (-999.0)
+
+/* ESC profile (the brushless bench): INA226, DS18B20, speed edges. */
 void br_config_default(br_config *c);
+/* DC motor profile (bench v0): ADC measurements, back-EMF speed, no temperature sensor, 5 to 6 V limits. Driver family DRV8833. */
+void br_config_default_dcmotor(br_config *c);
+
+/* Driver families of the DC motor profile: sets the six levels dir1/dir2/en (rest and run), see docs/bench/BRIDGE.md. */
+#define BR_DRV_DRV8833  0
+#define BR_DRV_L9110    1
+#define BR_DRV_L298N    2
+#define BR_DRV_TB6612   3
+void br_dc_driver_preset(br_config *c, int family);
 
 /* ------------------------------------------------------------------ protocol (proto.c) */
 #define BR_LINE_MAX 64u            /* bytes of one line, the newline not counted: longer is dropped */
@@ -183,6 +223,26 @@ double br_speed_rpm(br_speed *sp, const br_config *c, uint32_t now_ts);
 /* rpm = 60 * counts_per_s / (period_counts * marks_per_rev); 0 for period 0. */
 double br_period_to_rpm(uint32_t period_counts, double counts_per_s, uint32_t marks_per_rev);
 
+/* ---- DC motor profile: ADC conversions (conv.c). counts are averaged 12 bit ADC counts (0..4095). */
+#define BR_ADC_FULL_SCALE 4095.0
+double br_adc_volts(double counts, double vref_v);                       /* counts * vref / 4095 */
+double br_dc_bus_v(double counts, const br_config *c);                   /* (adc volts - bus_offset_v) * bus_divider */
+double br_dc_current_a(double counts, const br_config *c);               /* (adc volts - i_offset_v) / shunt_ohm */
+double br_dc_motor_v(double counts, const br_config *c);                 /* adc volts * emf_divider + emf_offset_v */
+/* rpm = emf / ke * 60 / (2 pi). 0 when ke is not set (<= 0) or the emf is not positive.
+ * ESTIMATE: it is only as good as ke, a parameter the PC model also contains. */
+double br_emf_to_rpm(double emf_v, double ke_v_s_per_rad);
+uint32_t br_pwm_period_ticks(const br_config *c);                        /* counts_per_s / pwm_hz, rounded */
+uint32_t br_duty_to_compare(double duty, uint32_t period_ticks);         /* duty * period, rounded, clamped to 0..period */
+
+/* Levels of the four output pins of the DC motor profile. pwm_active 0: the PWM pin is a plain output held low. */
+typedef struct {
+    uint8_t pwm_active;
+    uint8_t dir1, dir2, en;
+} br_dc_levels;
+/* driving = 1 only while the state is RUNNING. Anything else gives the levels that leave the motor undriven. */
+void br_dc_outputs(const br_config *c, int driving, br_dc_levels *out);
+
 /* ------------------------------------------------------------------ the whole bridge (bridge.c)
  * Everything main.c does per tick except the hardware access, so the firmware and the PC simulation run
  * the same code. Call sequence, with simulated or real time (now_ms may wrap):
@@ -221,14 +281,35 @@ typedef struct {
     double    ticks_per_us;
     double    last_u, last_i, last_temp;
     uint32_t  have_temp, temp_good_ms;
+    /* DC motor profile */
+    double    emf_v;               /* V, last valid motor terminal voltage (with emf_offset_v) */
+    int       emf_valid;           /* 1 when emf_v was measured in the last tick, 0 when it is held (duty above emf_duty_max, or no sample) */
+    double    i_report;            /* A, the current of the telemetry line */
+    uint32_t  pwm_compare;         /* DC profile: compare value of the PWM (duty * period ticks) */
+    br_dc_levels dc;               /* DC profile: levels of the output pins after every tick */
 } br_bridge;
 
-/* Output at duty 0 (pulse_ticks is the throttle 0 pulse), state DISARMED. */
+/* Output at duty 0 (pulse_ticks is the throttle 0 pulse), state DISARMED. ESC profile. */
 void br_bridge_init(br_bridge *b, uint32_t boot_info_bits, double ticks_per_us);
+/* Same with a profile: BR_PROFILE_ESC (as above) or BR_PROFILE_DCMOTOR (br_config_default_dcmotor; the outputs are pwm_compare
+ * and dc instead of pulse_ticks; ticks_per_us is not used, the PWM period comes from cfg.counts_per_s and cfg.pwm_hz). */
+void br_bridge_init_profile(br_bridge *b, uint32_t boot_info_bits, double ticks_per_us, int profile);
 /* One received byte. Returns 1 when it completed a valid command (stored with its arrival time, one answer queued). */
 int br_bridge_feed(br_bridge *b, uint8_t byte, uint32_t now_ms);
 /* One control tick (10 ms): sensor values in, supervisor step, pulse out. */
 void br_bridge_tick(br_bridge *b, uint32_t now_ms, const br_inputs *in);
+/* What the DC motor bench measures with the ADC in one control tick (sums over the sampled PWM periods). */
+typedef struct {
+    uint32_t n_on;                 /* periods sampled in the on-time (current and bus voltage), also at duty 0 */
+    uint32_t sum_bus, sum_cur;     /* sums of the raw counts of those samples */
+    uint32_t n_off;                /* periods sampled near the end of the off-time (motor terminal voltage) */
+    uint32_t sum_emf;
+    uint32_t faults;               /* ADC time outs since the last tick; any fault, or no sample at all, is a power sensor failure */
+} br_adc_raw;
+/* DC profile tick: converts the ADC sums with the knobs of b.cfg, applies the validity rules (on-time too short, off-time too short),
+ * takes the speed from the back-EMF, the edges (edge_rpm) or none according to b.cfg.speed_source, then runs br_bridge_tick. */
+void br_bridge_tick_dc(br_bridge *b, uint32_t now_ms, const br_adc_raw *raw, double edge_rpm);
+
 /* The next queued answer as a telemetry line (values of the last tick, no negative U_BUS or RPM, no nan).
  * Returns its length, 0 when none is waiting. cap must be at least BR_TLM_MAX. */
 size_t br_bridge_reply(br_bridge *b, char *out, size_t cap);

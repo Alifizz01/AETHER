@@ -12,7 +12,7 @@
 #define ESC_TICKS_PER_US  16u         /* ESC timer counts at the 16 MHz timer clock: 1/16 us per tick */
 #define ESC_PERIOD_US     20000u      /* 50 Hz */
 #define ESC_SAFE_PULSE_US 1000u       /* throttle 0 before the configuration exists: equals the default pulse_min_us */
-#define ESC_DEADMAN_MS    50u         /* the main loop must report in at least this often */
+#define OUT_DEADMAN_MS    50u         /* the main loop must report in at least this often */
 
 /* Cortex-M interrupt mask: returns the old state for hal_irq_restore. */
 static inline uint32_t hal_irq_disable(void) {
@@ -45,13 +45,25 @@ int hal_reset_was_watchdog(void);     /* reads and clears the reset flags */
 void hal_wdg_start(void);             /* about 200 ms (LSI is 32 kHz nominal, 17..47 kHz: 136..376 ms) */
 void hal_wdg_kick(void);              /* does nothing once the dead man switch has fired: the chip then resets */
 
-/* ---- hal_pwm.c: ESC output and the speed capture */
-void esc_pwm_safe_start(void);        /* first call of Reset_Handler: output at ESC_SAFE_PULSE_US, needs no RAM */
-void esc_pwm_set(uint32_t ticks);     /* pulse width in 1/16 us; ignored after the dead man switch fired */
-void esc_deadman_arm(uint32_t now_ms);
-void esc_heartbeat(uint32_t now_ms);  /* the main loop calls this once per iteration */
-void esc_deadman_tick(uint32_t now_ms); /* SysTick: forces the safe pulse when the heartbeat stopped */
-int esc_deadman_fired(void);
+/* ---- output stage, one of two files per profile: hal_pwm.c (ESC) or hal_dcmotor.c (DC motor) */
+void out_safe_start(void);            /* first call of Reset_Handler. ESC: pulse of ESC_SAFE_PULSE_US. DC motor: all four output pins low. Needs no RAM */
+void esc_pwm_set(uint32_t ticks);     /* ESC: pulse width in 1/16 us; ignored after the dead man switch fired */
+void out_deadman_arm(uint32_t now_ms);
+void out_heartbeat(uint32_t now_ms);  /* the main loop calls this once per iteration */
+void out_deadman_tick(uint32_t now_ms); /* SysTick: forces the safe pulse when the heartbeat stopped */
+int out_deadman_fired(void);
+/* DC motor profile (hal_dcmotor.c). One PWM period is period_ticks of the 16 MHz timer. */
+typedef struct {
+    uint32_t n_on, sum_bus, sum_cur;      /* ADC samples taken in the on-time (current, then bus voltage) */
+    uint32_t n_off, sum_emf;              /* ADC samples taken near the end of the off-time (motor terminal) */
+    uint32_t faults;                      /* ADC time outs; stays 1 for good once the ADC has failed */
+} hal_adc_acc;
+void dc_init(uint32_t period_ticks);      /* PWM timer, ADC and the sampling interrupt. Outputs stay undriven */
+/* pwm_active 1: the PWM pin carries the PWM with compare value `compare`; 0: it is a plain output held low. dir1, dir2, en: levels. */
+void dc_set(int pwm_active, uint32_t compare, int dir1, int dir2, int en);
+void dc_collect(hal_adc_acc *out);        /* the sums of the last tick, cleared by the call */
+
+/* ---- hal_capture.c: speed edges (both profiles) */
 void speed_capture_init(void);
 int speed_capture_pop(uint32_t *ts);  /* oldest edge timestamp, 1 when there was one */
 uint32_t speed_capture_now(void);     /* the capture timer counter now */

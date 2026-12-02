@@ -23,6 +23,7 @@
 #define RCC_CFGR   REG32(RCC_BASE + 0x08u)                    /* bits 3:2 SWS, bits 1:0 SW (00 = HSI) */
 #define RCC_AHB1ENR REG32(RCC_BASE + 0x30u)                   /* bit n: GPIO port n (A = 0) */
 #define RCC_APB1ENR REG32(RCC_BASE + 0x40u)
+#define RCC_APB2ENR REG32(RCC_BASE + 0x44u)                   /* bit 8 ADC1EN */
 #define RCC_CSR    REG32(RCC_BASE + 0x74u)                    /* verify against RM0090: bit 29 IWDGRSTF, bit 24 RMVF */
 #define RCC_CSR_IWDGRSTF (1u << 29)
 #define RCC_CSR_RMVF     (1u << 24)
@@ -93,6 +94,18 @@
 #define I2C_SR2(b)   REG32((b) + 0x18u)       /* 0 MSL, 1 BUSY */
 #define I2C_CCR(b)   REG32((b) + 0x1Cu)
 #define I2C_TRISE(b) REG32((b) + 0x20u)
+
+/* ---- ADC1 (RM0090 chapter 13). The register offsets are the ones of Takt/stm32/build.py, which ran on this board. */
+#define ADC1_BASE   0x40012000u
+#define ADC_SR      REG32(ADC1_BASE + 0x00u)  /* bit 1 EOC (cleared by reading DR), bit 4 STRT, bit 5 OVR; write 0 to clear */
+#define ADC_CR2     REG32(ADC1_BASE + 0x08u)  /* bit 0 ADON, bit 30 SWSTART */
+#define ADC_SMPR1   REG32(ADC1_BASE + 0x0Cu)  /* 3 bits per channel, channels 10 to 18 */
+#define ADC_SMPR2   REG32(ADC1_BASE + 0x10u)  /* 3 bits per channel, channels 0 to 9 */
+#define ADC_SQR1    REG32(ADC1_BASE + 0x2Cu)  /* bits 23:20 = number of conversions - 1 */
+#define ADC_SQR3    REG32(ADC1_BASE + 0x34u)  /* bits 4:0 = channel of the first conversion */
+#define ADC_DR      REG32(ADC1_BASE + 0x4Cu)  /* 12 bit result, right aligned */
+#define ADC_CCR     REG32(0x40012304u)        /* bits 17:16 ADCPRE: 00 = PCLK2 / 2 = 8 MHz ADC clock (verify against RM0090) */
+#define APB2EN_ADC1 (1u << 8)
 
 /* ---- independent watchdog (RM0090 chapter 20) */
 #define IWDG_KR  REG32(IWDG_BASE + 0x00u)     /* 0xCCCC start, 0x5555 unlock PR / RLR, 0xAAAA reload */

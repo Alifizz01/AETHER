@@ -1,10 +1,16 @@
 # Builds the bench bridge firmware for the STM32F407 with the ARM GCC of STM32CubeIDE (or one on PATH).
-# Output goes OUTSIDE the repo: bench_bridge.elf, .bin and .map in %USERPROFILE%\build\aether\bridge.
+# Output goes OUTSIDE the repo: bench_bridge_<profile>.elf, .bin and .map in %USERPROFILE%\build\aether\bridge.
 # Does not flash anything. Fails when the compiler prints a single warning.
-#   powershell -ExecutionPolicy Bypass -File firmware\bench_bridge\build.ps1
-#   -Calibration builds bench_bridge_calibration.* with the hard maximum duty raised to 1.0 and the undervoltage limit 0: ONLY for the ESC
-#   throttle calibration step of docs\bench\BRIDGE.md, never for anything else.
-param([string]$OutDir = "$env:USERPROFILE\build\aether\bridge", [switch]$Calibration)
+#   powershell -ExecutionPolicy Bypass -File firmware\bench_bridge\build.ps1                       (dcmotor, the default)
+#   powershell -ExecutionPolicy Bypass -File firmware\bench_bridge\build.ps1 -Profile esc
+#   -Profile  dcmotor: brushed DC motor behind an H-bridge board, own ADC (bench v0). esc: brushless motor with an ESC.
+#   -Driver   DC motor profile only: the driver family the pins are wired for: drv8833 (default), l9110, l298n, tb6612.
+#   -Calibration (esc only) builds bench_bridge_esc_calibration.* with the hard maximum duty raised to 1.0 and the undervoltage
+#   limit 0: ONLY for the ESC throttle calibration step of docs\bench\BRIDGE.md, never for anything else.
+param([string]$OutDir = "$env:USERPROFILE\build\aether\bridge",
+      [ValidateSet("dcmotor", "esc")][string]$Profile = "dcmotor",
+      [ValidateSet("drv8833", "l9110", "l298n", "tb6612")][string]$Driver = "drv8833",
+      [switch]$Calibration)
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
 
@@ -25,19 +31,25 @@ Write-Host ("compiler: " + $gcc)
 & $gcc --version | Select-Object -First 1
 
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$name = if ($Calibration) { "bench_bridge_calibration" } else { "bench_bridge" }
+if ($Calibration -and $Profile -ne "esc") { throw "-Calibration is for the esc profile only" }
+$name = "bench_bridge_$Profile"
+if ($Calibration) { $name = "${name}_calibration" }
+Write-Host ("profile: $Profile" + $(if ($Profile -eq "dcmotor") { ", driver: $Driver" } else { "" }))
 $elf = Join-Path $OutDir "$name.elf"
 $bin = Join-Path $OutDir "$name.bin"
 $map = Join-Path $OutDir "$name.map"
 Remove-Item $elf, $bin, $map -ErrorAction SilentlyContinue
 
 # 2. build. Soft float on purpose: the FPU is not enabled anywhere, so a hard float build would fault.
-$sources = @("startup.c", "main.c", "core\proto.c", "core\supervisor.c", "core\bridge.c", "core\conv.c",
-             "hal\hal_core.c", "hal\hal_pwm.c", "hal\hal_uart.c", "hal\hal_i2c.c", "hal\hal_onewire.c", "hal\rt.c") |
-    ForEach-Object { Join-Path $here $_ }
+$common = @("startup.c", "main.c", "core\proto.c", "core\supervisor.c", "core\bridge.c", "core\conv.c",
+            "hal\hal_core.c", "hal\hal_uart.c", "hal\hal_capture.c", "hal\rt.c")
+$perProfile = if ($Profile -eq "esc") { @("hal\hal_pwm.c", "hal\hal_i2c.c", "hal\hal_onewire.c") } else { @("hal\hal_dcmotor.c") }
+$sources = ($common + $perProfile) | ForEach-Object { Join-Path $here $_ }
+$profileId = if ($Profile -eq "esc") { 1 } else { 2 }                       # BR_FW_ESC, BR_FW_DCMOTOR of profile.h
+$driverId = @{ "drv8833" = 0; "l9110" = 1; "l298n" = 2; "tb6612" = 3 }[$Driver]   # BR_DRV_* of core/bridge_core.h
 $flags = @("-mcpu=cortex-m4", "-mthumb", "-mfloat-abi=soft", "-Os", "-std=gnu99", "-Wall", "-Wextra",
            "-ffreestanding", "-fno-common", "-ffunction-sections", "-fdata-sections",
-           "-nostdlib", "-nostartfiles", "-I", $here)
+           "-nostdlib", "-nostartfiles", "-I", $here, "-DBR_FW_PROFILE=$profileId", "-DBR_FW_DC_DRIVER=$driverId")
 if ($Calibration) { $flags += "-DBR_DEFAULT_DUTY_MAX=1.0", "-DBR_DEFAULT_V_MIN=0.0"; Write-Host "CALIBRATION BUILD: hard maximum duty 1.0, undervoltage limit 0" }
 $link = @("-T", (Join-Path $here "link.ld"), "-Wl,--gc-sections", "-Wl,-Map=$map", "-o", $elf, "-lgcc")
 

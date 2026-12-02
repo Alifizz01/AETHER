@@ -216,15 +216,18 @@ loopback only (`aether_studio --bench-server <port>` serves the virtual bench).
 ### The real bench: in preparation, nothing has spun yet
 
 [`firmware/bench_bridge`](firmware/bench_bridge) is the firmware for an STM32F407 board that
-sits between the PC and the motor: it turns the throttle command into the pulse of a hobby ESC
-and measures bus voltage, DC current, shaft speed and motor temperature. Where it stands:
+sits between the PC and the motor: it turns the throttle command into the drive signal and
+measures bus voltage, DC current and shaft speed. It has two profiles. The first bench is a
+small brushed DC motor on an H-bridge driver at 5 V, measured with the STM32's own ADC, with
+the speed estimated from the back-EMF. The second, for later, is a brushless motor on a hobby
+ESC with an INA226 current sensor and a temperature probe. Where it stands:
 
 | Part | State |
 |---|---|
-| Protocol and safety logic (arming, command timeout, ramp limits, latched trips, hard throttle limit) | plain C that runs on the chip and on the PC. The `bridge_core` test checks it 9.18 million times, including 1.5 million random steps against its invariants |
+| Protocol and safety logic (arming, command timeout, ramp limits, latched trips, hard throttle limit) | plain C that runs on the chip and on the PC. The `bridge_core` test checks it 21.2 million times, including 3.2 million random steps against its invariants, for both profiles |
 | AETHER Studio against that logic | the self-test runs whole shadow runs against the firmware's own code in process: keep-alive, arming, a trip, a lost sensor, Stop, Disconnect |
-| Hardware drivers (timers, I2C, 1-Wire, UART, watchdog) | compiled to an 11 kB binary, **never run on the board** |
-| Motor, ESC, sensors, supply | not bought yet |
+| Hardware drivers (timers, ADC, I2C, 1-Wire, UART, watchdog) | compiled to a 12 kB binary per profile, **never run on the board** |
+| Bench v0 (brushed DC motor, driver board, 5 V source) | parts on hand, not wired yet |
 
 The bring-up steps, the pin table and every limit with its default are in
 [`docs/bench/BRIDGE.md`](docs/bench/BRIDGE.md).
