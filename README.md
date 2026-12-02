@@ -231,7 +231,7 @@ and compare every value (relative tolerance 1e-6, in practice the difference is 
 
 | Layer | Values compared with the Python reference | Largest relative difference |
 |---|---|---|
-| `model` | 22,272 | 1.94e-16 |
+| `model` | 22,258 | 1.94e-16 |
 | `sim` | 116,006 | 2.75e-16 |
 | `hardware` | 17,733 | 2.18e-16 |
 | `analysis` | 119,980 | 2.74e-16 |
@@ -248,8 +248,15 @@ duty unchecked. The C++ refuses both.
 Each of the tests can fail: for every golden file a copy with one perturbed value was run and
 rejected.
 
-The program is built and tested on Windows with MinGW g++. On every push a CI job also builds
-the four libraries with GCC on Linux and runs the golden tests there.
+The program is built and tested on Windows with MinGW g++, and the differences in the table are
+from that build. On every push a CI job also builds the four libraries with GCC on Linux and
+runs the golden tests there. On Linux the last digits differ more, because glibc rounds `pow`,
+`sin` and `exp` differently, and all compared values stay within the 1e-6 tolerance.
+
+Fourteen values of the model layer are counted but not compared: efficiencies beyond +-10. They
+occur where a propeller windmills and the input power passes through zero, so the quotient
+reaches values like -1e8 and its last digits depend on the math library. Every other field of
+those operating points is compared.
 
 ---
 
