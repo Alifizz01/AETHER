@@ -1,0 +1,73 @@
+#pragma once
+#include "propertyinspector.hpp"
+#include "shadowrun.hpp"
+
+#include <QObject>
+#include <atomic>
+#include <memory>
+
+class QThread;
+class Studio;
+class TcpBench;
+namespace aether {
+struct BenchInterface;
+}
+
+// The HARDWARE toolstrip tab: the bench link (virtual or TCP), the shadow run in a worker thread, and the
+// shadow options shown in the Property Inspector under the Bench node.
+//
+// Threads: the GUI thread connects and disconnects. During a shadow run the bench (and the TCP socket)
+// belong to the worker thread, the GUI only sets the stop flag. The result comes back as a queued call.
+class HardwareController : public QObject {
+    Q_OBJECT
+public:
+    explicit HardwareController(Studio& studio);
+    ~HardwareController() override;
+
+    bool connected() const { return bench_ != nullptr; }
+    bool running() const { return running_; }
+    aether::BenchInterface* bench() const { return bench_.get(); }
+    TcpBench* tcp() const { return tcp_; }
+    const ShadowSettings& settings() const { return settings_; }
+
+    // Connect to what the toolstrip says (virtual bench, or the TCP host, port and wire mode).
+    bool connectBench();
+    // Stops a running shadow run first, commands throttle 0 while the link is up, then closes it.
+    void disconnectBench();
+    // Needs a connected bench. A TCP bench asks for the safety confirmation first (once per session).
+    bool startShadow();
+    void stopShadow();  // sets the flag the wait callback checks, returns at once
+    // Virtual bench, in this thread, no connection needed: for `--study shadow-run` and the self-test.
+    bool shadowOnVirtualBench();
+
+    // Inspector view of the shadow options. setParam refuses while a run is active.
+    QVector<Param> params() const;
+    bool setParam(const QString& key, double value);
+
+    // INTERNAL, never reachable from the toolstrip, a dialog or the command line: lets the self-test skip the
+    // safety dialog for a bench on 127.0.0.1. Any other host still asks.
+    void skipSafetyDialogForLoopback(bool on) { skipForLoopback_ = on; }
+    static const char* safetyText();
+
+signals:
+    void shadowFinished(bool stopped);
+    void linkChanged();
+
+private:
+    void updateUi();
+    void onFinished(const ShadowOutcome& o, const QString& benchName, bool virtualBench);
+    void stopAndJoin();
+    bool confirmSafety();
+    void closeLink(const QString& why);
+    QString benchName() const;
+
+    Studio& studio_;
+    std::unique_ptr<aether::BenchInterface> bench_;
+    TcpBench* tcp_ = nullptr;  // bench_ when it is a TCP bench
+    ShadowSettings settings_;
+    std::unique_ptr<QThread> thread_;
+    std::atomic<bool> stop_{false};
+    bool running_ = false;
+    bool safetyConfirmed_ = false;
+    bool skipForLoopback_ = false;
+};
