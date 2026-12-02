@@ -1,0 +1,22 @@
+{
+  "_meta": {
+    "vehicle_type": "vtol",
+    "title": "Quadplane, 1.6 m span, 4 lift rotors + 1 tractor cruise motor",
+    "note": "Lift rotors: motor, ESC and 10x4.5 prop as mission_demo.json. Cruise: same motor and ESC on the MEASURED UIUC APC SF 10x7. One 6S2P pack feeds both. Airframe numbers (dry mass, wing, cd0, the drag penalty of booms and stopped rotors) are ILLUSTRATIVE, typical of the class, not a measured aircraft."
+  },
+  "motor": {"name": "Test Motor", "k_e": 0.0106, "R_phase": 0.05, "i_no_load": 0.8, "pole_pairs": 7,
+            "i_max": 35, "v_max": 26.0, "r_thermal": 0.5},
+  "inverter": {"name": "Test Inverter", "i_max": 45, "u_max": 30.0, "r_ds_on": 0.004, "n_conducting": 2,
+               "f_sw": 20000, "e_sw": 5e-5, "u_sw_ref": 26.0, "i_sw_ref": 40.0},
+  "cell": {"chemistry": "NMC", "capacity_ah": 3.0, "r_internal": 0.020, "u_full": 4.2, "u_empty": 3.0,
+           "i_max": 35.0, "r_thermal": 0.2},
+  "pack": {"name": "6S2P", "n_series": 6, "n_parallel": 2, "r_wiring": 0.010},
+  "propeller": {"name": "10x4.5 lift", "diameter_in": 10.0, "pitch_in": 4.5, "c_t": 0.10, "c_q": 0.0075,
+                "tip_speed_max": 240},
+  "propeller_table": {"name": "APC SF 10x7 (UIUC)", "diameter_in": 10, "pitch_in": 7,
+                      "static_file": "apcsf_10x7_static_kt0827.txt",
+                      "tunnel_files": ["apcsf_10x7_kt0828_3008.txt", "apcsf_10x7_kt0830_3999.txt",
+                                       "apcsf_10x7_kt0831_5003.txt", "apcsf_10x7_kt0833_6006.txt"]},
+  "airframe": {"span_m": 1.6, "wing_area_m2": 0.40, "cd0": 0.035, "cd0_lift_system": 0.012, "oswald_e": 0.8,
+               "cl_max": 1.1, "alpha_l0_deg": -2.0, "dry_mass_kg": 1.45}
+}
