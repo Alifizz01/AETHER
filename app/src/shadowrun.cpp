@@ -1,6 +1,7 @@
 #include "shadowrun.hpp"
 
 #include "benchstatus.hpp"
+#include "bridge_core.h"
 #include "studies.hpp"
 
 #include "aether/bench_demos.hpp"
@@ -22,6 +23,7 @@ struct RunBench : aether::BenchInterface {
     QString first;
     double lastDuty = 0.0, lastUBus = 24.0;
     unsigned statusSeen = 0;
+    bool sawNoTemp = false;  // an answer carried BR_TEMP_NONE_C
     void connect() override { inner.connect(); }
     void disconnect() override { inner.disconnect(); }
     void command_duty(double d, double u) override
@@ -40,6 +42,7 @@ struct RunBench : aether::BenchInterface {
         try {
             const aether::Telemetry t = inner.read_telemetry();
             if (t.status != 0) statusSeen = static_cast<unsigned>(t.status);
+            if (t.temp_c == BR_TEMP_NONE_C) sawNoTemp = true;
             return t;
         } catch (const std::exception& e) {
             if (first.isEmpty()) first = QString::fromUtf8(e.what());
@@ -84,34 +87,39 @@ QString stopHint(unsigned status, double ceiling)
 const char* unitOf(const std::string& signal) { return signal == "u_bus" ? "V" : signal == "i_dc" ? "A" : "rpm"; }
 }  // namespace
 
+ArmingSteps::Result ArmingSteps::step(aether::BenchInterface& bench, double uBus, QString* why, unsigned* status, aether::Telemetry* tlm)
+{
+    bench.command_duty(0.0, uBus);
+    const aether::Telemetry t = bench.read_telemetry();
+    if (tlm) *tlm = t;
+    const unsigned st = static_cast<unsigned>(t.status);
+    if (status) *status = st;
+    if (st == 0 && zeroSince_ < 0) zeroSince_ = t_;
+    const bool failed = (st != 0 && zeroSince_ >= 0) /* it was fine, now something is wrong */ || (zeroSince_ < 0 && t_ >= kArmTimeoutMs);
+    if (failed) {
+        if (why)
+            *why = QString("The bench bridge did not arm: status %1 (%2). It arms only when every sensor is healthy and a duty 0 command arrives after the cause is gone.")
+                       .arg(statusHex(st), statusText(st));
+        return Failed;
+    }
+    if (zeroSince_ >= 0 && t_ - zeroSince_ >= kArmHoldMs) return Armed;
+    t_ += kKeepAliveMs;
+    return Pending;
+}
+
 bool armBench(aether::BenchInterface& bench, const ShadowSettings& s, const std::atomic<bool>& stop, QString* why, unsigned* status)
 {
-    int t = 0;  // simulated or real milliseconds, counted from the waits themselves
-    int zeroSince = -1;
-    unsigned st = 0;
+    ArmingSteps a;
     for (;;) {
-        bench.command_duty(0.0, s.uBus);
-        st = static_cast<unsigned>(bench.read_telemetry().status);
-        if (st == 0 && zeroSince < 0) zeroSince = t;
-        if (st != 0 && zeroSince >= 0) break;  // it was fine, now something is wrong: report it
-        if (zeroSince >= 0 && t - zeroSince >= kArmHoldMs) {
-            if (status) *status = 0;
-            return true;
-        }
-        if (zeroSince < 0 && t >= kArmTimeoutMs) break;
+        const ArmingSteps::Result r = a.step(bench, s.uBus, why, status);
+        if (r == ArmingSteps::Armed) return true;
+        if (r == ArmingSteps::Failed) return false;
         if (stop) {
             if (why) *why = "stopped while arming";
-            if (status) *status = st;
             return false;
         }
         sleepFor(s.armSleepMs, kKeepAliveMs, stop);
-        t += kKeepAliveMs;
     }
-    if (status) *status = st;
-    if (why)
-        *why = QString("The bench bridge did not arm: status %1 (%2). It arms only when every sensor is healthy and a duty 0 command arrives after the cause is gone.")
-                   .arg(statusHex(st), statusText(st));
-    return false;
 }
 
 ShadowOutcome runShadow(aether::BenchInterface& bench, const ShadowSettings& s, bool realTime, const std::atomic<bool>& stop)
@@ -199,10 +207,38 @@ ShadowOutcome runShadow(aether::BenchInterface& bench, const ShadowSettings& s, 
             out.simU.push_back(r.sim_u_bus);
             out.realI.push_back(r.real_i_dc);
             out.simI.push_back(r.sim_i_dc);
-            out.realRpm.push_back(r.real_rpm);
+            out.realRpm.push_back(r.real_rpm);  // cleared below when the bridge has no speed
             out.simRpm.push_back(r.sim_rpm);
         }
-        const aether::Summary g = aether::grade(run.rows);
+        out.noTemperature = guarded.sawNoTemp;
+        // A back-EMF speed reads 0 until the motor constant k_e is set in the firmware. Reported speed exactly 0 on every row with a
+        // current above zero is "no speed", not a measurement: it is not compared and not plotted.
+        if (realTime) {
+            int loaded = 0, zeroSpeed = 0;
+            for (const aether::ShadowRow& r : run.rows)
+                if (r.real_i_dc > 0.0) {
+                    ++loaded;
+                    zeroSpeed += r.real_rpm == 0.0;
+                }
+            out.speedNotCompared = loaded > 0 && zeroSpeed == loaded;
+        }
+        std::vector<aether::ShadowRow> graded = run.rows;
+        if (out.speedNotCompared) {
+            for (aether::ShadowRow& r : graded) r.real_rpm = r.sim_rpm;  // error 0: dropped from the result below
+            out.realRpm.clear();
+        }
+        aether::Summary g = aether::grade(graded);
+        if (out.speedNotCompared) {  // take the rpm rows out again (they all passed with error 0, so the verdict is not changed)
+            for (auto it = g.by_signal.begin(); it != g.by_signal.end();)
+                if (it->signal == "rpm") {
+                    g.n_rows -= it->n;
+                    g.n_pass -= it->n - it->n_fail;
+                    g.n_fail -= it->n_fail;
+                    it = g.by_signal.erase(it);
+                } else {
+                    ++it;
+                }
+        }
         out.verdict = QString::fromStdString(g.verdict);
         out.nRows = g.n_rows;
         out.nPass = g.n_pass;
@@ -244,6 +280,8 @@ StudyResult shadowStudy(const ShadowOutcome& o, const QString& benchName, bool v
     } else {
         r.note = stopped + QString("Bench: %1. Model: nominal powertrain of the layer on a lab supply (config A), shadow_demo_profile, not the loaded vehicle.").arg(benchName);
     }
+    if (o.noTemperature) r.note += "\nThe bench has no temperature sensor: TEMP_C reads the no-sensor value, so temperature is neither shown nor compared.";
+    if (o.speedNotCompared) r.note += "\nThe bridge reports speed 0: its back-EMF constant k_e is not set, so speed is not compared.";
     if (virtualBench) r.caution = "Real series: virtual bench (emulator with deliberately offset parameters), not hardware data.";
     const QString x = "Time (s)";
     auto add = [&](const QString& title, const QString& a, const QVector<double>& ya, const QString& b = {}, const QVector<double>& yb = {}) {
@@ -268,7 +306,10 @@ StudyResult shadowStudy(const ShadowOutcome& o, const QString& benchName, bool v
     add("Throttle after the slew limit (-)", "throttle", o.throttle);
     add("Bus voltage (V)", "real_u_bus", o.realU, "sim_u_bus", o.simU);
     add("Pack current (A)", "real_i_dc", o.realI, "sim_i_dc", o.simI);
-    add("Shaft speed (rpm)", "real_rpm", o.realRpm, "sim_rpm", o.simRpm);
+    if (o.speedNotCompared)
+        add("Speed (bridge estimate or sensor)", "sim_rpm", o.simRpm);  // the bridge's 0 is not a measurement: only the model is drawn
+    else
+        add(o.real ? "Speed (bridge estimate or sensor)" : "Shaft speed (rpm)", "real_rpm", o.realRpm, "sim_rpm", o.simRpm);
 
     r.readout.header = {"Quantity", "Value"};
     r.readout.rows = {{"Run ended", o.reason},

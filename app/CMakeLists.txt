@@ -53,6 +53,7 @@ add_executable(aether_studio WIN32
     src/analysiscontroller.cpp
     src/benchchannel.cpp
     src/benchstatus.cpp
+    src/jogbutton.cpp
     src/benchlink.cpp
     src/serialbench.cpp
     src/benchserver.cpp

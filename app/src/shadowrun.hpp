@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <functional>
+#include "aether/interface.hpp"
 
 namespace aether {
 struct BenchInterface;
@@ -38,6 +39,8 @@ struct SignalGrade {
 struct ShadowOutcome {
     bool stopped = false;  // Stop was pressed: the rows logged so far are in the vectors below
     double stopT = 0;      // s, time of the tick that did not run, when stopped
+    bool noTemperature = false;    // the bench answered the no-sensor temperature (BR_TEMP_NONE_C)
+    bool speedNotCompared = false; // the bridge reported speed 0 under load (back-EMF constant not set): left out of the grade
     bool bridgeStop = false;  // the bridge reported a non-zero status word and the run stopped on it
     unsigned benchStatus = 0; // that status word
     QString statusNames;      // decoded, "over-current, not armed"
@@ -65,6 +68,19 @@ constexpr int kKeepAliveMs = 100;
 // configured with a longer hold, the first tick is answered with NOT_ARMED and the run stops with that message.
 constexpr int kArmHoldMs = 1200;
 constexpr int kArmTimeoutMs = 3000;  // no status 0 within this long: the bridge does not arm
+
+// The arming procedure one step at a time, so that a caller that must stay responsive (the jog) can run it from a timer.
+// Every step sends duty 0, reads the answer and decides: Armed once the status has been 0 and the hold time has passed,
+// Failed when the status does not reach 0 within kArmTimeoutMs or turns non-zero after it had been 0, else Pending.
+class ArmingSteps {
+public:
+    enum Result { Pending, Armed, Failed };
+    Result step(aether::BenchInterface& bench, double uBus, QString* why, unsigned* status, aether::Telemetry* tlm = nullptr);
+
+private:
+    int t_ = 0;  // milliseconds counted from the steps themselves (one step = kKeepAliveMs)
+    int zeroSince_ = -1;
+};
 
 // Sends duty 0 every kKeepAliveMs until the bridge has answered status 0 and the hold time has passed. False with the reason
 // (decoded status) in `why` when the status does not reach 0 within kArmTimeoutMs, or turns non-zero again during the hold.

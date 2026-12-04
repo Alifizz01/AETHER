@@ -10,6 +10,8 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDockWidget>
+#include <QDoubleSpinBox>
+#include "jogbutton.hpp"
 #include <QAbstractItemView>
 #include <QHBoxLayout>
 #include <QPushButton>
@@ -333,6 +335,16 @@ void MainWindow::buildToolstrip()
     p->beginSection("Run");
     p->addButton(a.shadowRun);
     p->addButton(a.stopShadow);
+    jogSpin_ = new QDoubleSpinBox;
+    jogSpin_->setRange(0.0, 0.25);  // the maximum follows the throttle ceiling
+    jogSpin_->setSingleStep(0.01);
+    jogSpin_->setLocale(QLocale::c());  // a point, like every number of the program
+    jogSpin_->setDecimals(2);
+    jogSpin_->setValue(0.0);
+    jogSpin_->setFixedWidth(64);
+    jogButton_ = new JogButton("Jog");
+    jogButton_->setFixedSize(64, 22);
+    p->addForm({{"Jog throttle", jogSpin_}, {"Jog", jogButton_}});
 
     p = toolstrip_->addTab("Analysis");
     p->beginSection("Studies");

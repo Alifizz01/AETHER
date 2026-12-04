@@ -2,6 +2,8 @@
 
 #include "benchlink.hpp"
 #include "benchstatus.hpp"
+#include "bridge_core.h"
+#include "jogbutton.hpp"
 #include "serialbench.hpp"
 #include "diagnosticviewer.hpp"
 #include "mainwindow.hpp"
@@ -12,6 +14,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
@@ -62,8 +65,17 @@ HardwareController::HardwareController(Studio& studio) : QObject(&studio), studi
         updateUi();
     });
     connect(studio.window().serialRefreshButton(), &QPushButton::clicked, this, [this] { refreshPorts(); });
+    // The bench monitor polls every 200 ms with duty 0: that is well under the 500 ms command timeout of the bridge, so the
+    // bridge stays armed between runs.
     monitor_.setInterval(200);
     connect(&monitor_, &QTimer::timeout, this, [this] { pollMonitor(); });
+    jogTimer_.setInterval(kKeepAliveMs);
+    connect(&jogTimer_, &QTimer::timeout, this, [this] { jogTick(); });
+    connect(studio.window().jogButton(), &JogButton::holdChanged, this, [this](bool on) {
+        if (on) jogPress();
+        else jogRelease();
+    });
+    syncJogSpin();
     refreshPorts();
     updateUi();
 }
@@ -87,6 +99,8 @@ void HardwareController::updateUi()
     w.serialPortCombo()->setEnabled(!connected() && serialChosen);
     w.baudCombo()->setEnabled(!connected() && serialChosen);
     w.serialRefreshButton()->setEnabled(!connected() && serialChosen);
+    w.jogSpin()->setEnabled(real_ != nullptr && !running_);  // the jog is for real benches, and not during a shadow run
+    w.jogButton()->setEnabled(real_ != nullptr && !running_);
     if (serialChosen) w.wireCombo()->setCurrentIndex(0);
     a.connectHw->setEnabled(!connected());
     a.disconnectHw->setEnabled(connected());
@@ -107,7 +121,10 @@ void HardwareController::updateUi()
         const int room = 400 - fm.horizontalAdvance(head);  // the status bar label stays about this wide
         text = head + MainWindow::warningsText(statusNames(status), fm, room);
     } else {
-        text = running_ ? "Bench: " + benchName() + ", shadow run active" : "Bench: " + benchName() + ", connected";
+        text = running_                         ? "Bench: " + benchName() + ", shadow run active"
+               : jog_ == JogState::Arming       ? "Bench: " + benchName() + ", arming for jog"
+               : jog_ == JogState::Driving      ? "Bench: " + benchName() + QString(", jog %1").arg(w.jogSpin()->value(), 0, 'f', 2)
+                                                : "Bench: " + benchName() + ", connected";
     }
     w.setBenchStatus(text);
     emit linkChanged();
@@ -246,7 +263,7 @@ void HardwareController::showMonitor()
 
 void HardwareController::pollMonitor()
 {
-    if (!real_ || running_) return;  // the worker thread owns the link during a run
+    if (!real_ || running_ || jog_ != JogState::Idle) return;  // the worker thread owns the link during a run, the jog during a jog
     try {
         real_->command_duty(0.0, settings_.uBus);  // the monitor never asks for anything but duty 0
         last_ = real_->read_telemetry();
@@ -272,6 +289,8 @@ void HardwareController::closeLink(const QString& why)
     }
     studio_.log(DiagnosticViewer::Info, "Bench disconnected: " + why);
     monitor_.stop();
+    jogTimer_.stop();
+    jog_ = JogState::Idle;
     haveLast_ = false;
     bench_.reset();
     real_ = nullptr;
@@ -282,6 +301,7 @@ void HardwareController::closeLink(const QString& why)
 void HardwareController::disconnectBench()
 {
     if (!connected()) return;
+    if (jog_ != JogState::Idle) endJog("Disconnect", false);
     stopAndJoin();
     closeLink("by the user");
     updateUi();
@@ -292,7 +312,7 @@ bool HardwareController::confirmSafety()
     if (safetyConfirmed_) return true;
     const QString host = tcp_ ? tcp_->host() : QString();  // a serial bench never skips the dialog
     if (skipForLoopback_ && (host == "127.0.0.1" || host == "localhost")) return true;
-    QMessageBox box(QMessageBox::NoIcon, "Shadow Run on a " + real_->kind(),
+    QMessageBox box(QMessageBox::NoIcon, "Jog or Shadow Run on a " + real_->kind(),
                     "The motor will spin. Confirm every point before the first run:", QMessageBox::NoButton, &studio_.window());
     box.setTextFormat(Qt::PlainText);
     box.setInformativeText(kChecklist);
@@ -300,7 +320,7 @@ bool HardwareController::confirmSafety()
     QPushButton* cancel = box.addButton(QMessageBox::Cancel);
     box.setDefaultButton(cancel);
     box.setEscapeButton(cancel);
-    monitor_.stop();  // nothing is sent while the owner reads the checklist
+    monitor_.stop();  // nothing is sent while the owner reads the checklist (the bridge may disarm meanwhile: a run or jog arms again)
     box.exec();
     if (connected()) monitor_.start();
     safetyConfirmed_ = box.clickedButton() != cancel && box.clickedButton() != nullptr;
@@ -310,7 +330,7 @@ bool HardwareController::confirmSafety()
 
 bool HardwareController::startShadow()
 {
-    if (!connected() || running_) return false;
+    if (!connected() || running_ || jog_ != JogState::Idle) return false;  // not while jogging
     if (real_ && !confirmSafety()) return false;
     stop_ = false;
     running_ = true;
@@ -400,8 +420,11 @@ QVector<Param> HardwareController::params() const
         int decimals;
         bool hex;
     };
+    // "no sensor": a bench without a temperature sensor answers BR_TEMP_NONE_C, which is not a reading
+    const bool tempNone = last_.temp_c == BR_TEMP_NONE_C;
     const Mon mon[] = {{"u_bus", "Bus voltage", "V", last_.u_bus, 2, false},   {"i_dc", "Bus current", "A", last_.i_dc, 3, false},
-                       {"rpm", "Speed", "rpm", last_.rpm, 0, false},           {"temp_c", "Temperature", "degC", last_.temp_c, 1, false},
+                       {"rpm", "Speed (bridge estimate or sensor)", "rpm", last_.rpm, 0, false},
+                       {"temp_c", "Temperature", "degC", tempNone ? 0.0 : last_.temp_c, 1, false},
                        {"status", "Status word", "", static_cast<double>(last_.status), 0, true}};
     for (const Mon& m : mon) {
         Param p;
@@ -410,7 +433,7 @@ QVector<Param> HardwareController::params() const
         p.unit = m.unit;
         p.group = "Bench monitor (duty 0)";
         p.value = haveLast_ ? m.v : 0;
-        p.hasValue = haveLast_;
+        p.hasValue = haveLast_ && !(tempNone && QString(m.key) == "temp_c");
         p.hex = m.hex;
         p.min = -1e9;
         p.max = 1e9;
@@ -438,7 +461,97 @@ bool HardwareController::setParam(const QString& key, double value)
     for (const Knob& k : kKnobs)
         if (key == QString("shd|") + k.key) {
             settings_.*k.member = qBound(k.lo, value, k.hi);
+            syncJogSpin();
             return true;
         }
     return false;
+}
+
+// ---------------------------------------------------------------------------------------------------- jog
+void HardwareController::syncJogSpin()
+{
+    QDoubleSpinBox* sp = studio_.window().jogSpin();
+    sp->setMaximum(settings_.ceiling);  // the jog never asks for more than the throttle ceiling (also clamps the value)
+}
+
+void HardwareController::jogPress()
+{
+    if (!real_ || running_ || jog_ != JogState::Idle) return;
+    const bool firstTime = !safetyConfirmed_;
+    if (!confirmSafety()) return;
+    if (firstTime) return;  // the checklist took the mouse: the owner presses again to jog
+    jog_ = JogState::Arming;
+    jogArm_ = ArmingSteps();
+    jogMessage_.clear();
+    monitor_.stop();
+    jogTimer_.start();
+    studio_.log(DiagnosticViewer::Info, "Jog: arming the bridge, then the throttle follows the Jog throttle box while the button is held");
+    updateUi();
+    jogTick();
+}
+
+void HardwareController::jogRelease()
+{
+    if (jog_ == JogState::Idle) return;
+    endJog("released", false);
+}
+
+void HardwareController::jogTick()
+{
+    if (jog_ == JogState::Idle || !real_) return;
+    try {
+        if (jog_ == JogState::Arming) {
+            QString why;
+            unsigned st = 0;
+            aether::Telemetry t;
+            const ArmingSteps::Result r = jogArm_.step(*bench_, settings_.uBus, &why, &st, &t);
+            last_ = t;
+            haveLast_ = true;
+            showMonitor();
+            if (r == ArmingSteps::Failed) {
+                endJog(why, true);
+                return;
+            }
+            if (r == ArmingSteps::Armed) {
+                jog_ = JogState::Driving;
+                updateUi();
+            }
+            return;
+        }
+        const double duty = std::min(studio_.window().jogSpin()->value(), settings_.ceiling);
+        bench_->command_duty(duty, settings_.uBus);
+        last_ = bench_->read_telemetry();
+        haveLast_ = true;
+        showMonitor();
+        updateUi();
+        if (last_.status != 0) endJog("the bridge reports status " + statusHex(static_cast<unsigned>(last_.status)) + ": " + statusText(static_cast<unsigned>(last_.status)), true);
+    } catch (const std::exception& e) {
+        endJog(QString("error: ") + e.what(), true);
+    }
+}
+
+// Every way out of a jog ends here: the timer stops, duty 0 goes on the wire (the answer is read to keep the link in step),
+// the monitor takes over again.
+void HardwareController::endJog(const QString& why, bool error)
+{
+    jogTimer_.stop();
+    jog_ = JogState::Idle;
+    jogMessage_ = "Jog ended: " + why;
+    if (bench_) {
+        try {
+            bench_->command_duty(0.0, settings_.uBus);
+            const aether::Telemetry t = bench_->read_telemetry();
+            last_ = t;
+            haveLast_ = true;
+        } catch (const std::exception&) {
+        }
+    }
+    studio_.log(error ? DiagnosticViewer::Warning : DiagnosticViewer::Info, jogMessage_);
+    if (real_ && !real_->connected()) {
+        closeLink("the link was lost");
+    } else if (connected()) {
+        monitor_.start();
+    }
+    showMonitor();
+    updateUi();
 }

@@ -10,6 +10,8 @@ class QAction;
 class QComboBox;
 class QDockWidget;
 class QLineEdit;
+class JogButton;
+class QDoubleSpinBox;
 class QLabel;
 class QPushButton;
 class QSpinBox;
@@ -56,6 +58,9 @@ public:
     QComboBox* serialPortCombo() const { return serialPort_; }
     QComboBox* baudCombo() const { return baud_; }
     QPushButton* serialRefreshButton() const { return refresh_; }
+    // RUN section: the jog (real benches only). The spin box is the jog throttle, 0 to the throttle ceiling.
+    QDoubleSpinBox* jogSpin() const { return jogSpin_; }
+    JogButton* jogButton() const { return jogButton_; }
     QWidget* tcpForm() const { return tcpForm_; }
     QWidget* serialForm() const { return serialForm_; }
     void setBenchStatus(const QString& text);  // status bar, right
@@ -124,6 +129,8 @@ private:
     QComboBox *vehicle_ = nullptr, *speed_ = nullptr, *bench_ = nullptr, *wire_ = nullptr;
     QComboBox *serialPort_ = nullptr, *baud_ = nullptr;
     QPushButton* refresh_ = nullptr;
+    QDoubleSpinBox* jogSpin_ = nullptr;
+    JogButton* jogButton_ = nullptr;
     QWidget *tcpForm_ = nullptr, *serialForm_ = nullptr;
     QLineEdit* host_ = nullptr;
     QSpinBox* port_ = nullptr;

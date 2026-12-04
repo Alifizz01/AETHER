@@ -46,6 +46,17 @@ public:
     // Bench monitor: one poll with duty 0 (about 5 times per second while a real bench is connected and no run
     // is active). Never sends another duty than 0. A bench that stops answering closes the link.
     void pollMonitor();
+
+    // Jog: a manual throttle for bring-up on a real bench, a dead-man control. The throttle is commanded only between jogPress()
+    // and jogRelease() (the Jog button calls them: mouse down and up, Space, focus lost, window deactivated). Arming first
+    // (the same steps as before a run), then the jog throttle every kKeepAliveMs, clamped to the throttle ceiling. Every way out
+    // (release, a non-zero status, any error, Disconnect, closing the program) ends with duty 0 on the wire.
+    // The safety checklist is asked before the first jog or run of the session; that press does not start the jog.
+    void jogPress();
+    void jogRelease();
+    void jogTick();  // the timer of the jog calls it; the self-test calls it with a simulated clock
+    bool jogging() const { return jog_ != JogState::Idle; }
+    QString lastJogMessage() const { return jogMessage_; }
     // Test hooks of the self-test (a simulated bridge with a simulated clock): waits of the arming loop and of the paced run,
     // and the keep-alive switch. The program never calls this.
     void setTestHooks(std::function<void(int)> armSleepMs, std::function<void(int)> paceSleepMs, bool keepAlive);
@@ -74,6 +85,13 @@ signals:
 private:
     void updateUi();
     void showMonitor();
+    void endJog(const QString& why, bool error);
+    void syncJogSpin();
+    enum class JogState { Idle, Arming, Driving };
+    JogState jog_ = JogState::Idle;
+    QTimer jogTimer_;
+    ArmingSteps jogArm_;
+    QString jogMessage_;
     void onFinished(const ShadowOutcome& o, const QString& benchName, bool virtualBench);
     void stopAndJoin();
     bool confirmSafety();
