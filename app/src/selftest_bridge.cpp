@@ -10,8 +10,14 @@
 //   motor voltage counts = ((k_e * omega - emf_offset_v) / emf_divider) / vref_v * 4095, omega = rpm * 2 pi / 60 of the VirtualBench,
 //                 k_e = 0.0104 V s/rad, the VirtualBench's own constant
 // every value rounded to a whole count and repeated for 40 samples per tick. The VirtualBench runs on 5 V (12 V for the ESC profile).
+// The speed comes from the firmware's default method, the coast window (BR_EMF_WINDOW): when the core asked for a window in a tick
+// (b.win_request), the next tick delivers its result as br_adc_raw.win_done = 1, win_n = 4 conversions, win_sum1 and win_sum2 = the
+// terminal counts of the half-window and the end-of-window sample, each the terminal stand-in above times win_n. The stand-in has
+// no motor inductance, so both samples are the same count; the test that makes them disagree adds windowDisagreeV to the second one.
+// BR_EMF_IN_PWM is fed too (n_off, sum_emf: the same terminal count) for the one check on that alternative method.
 // So the numbers a DC test sees are those of a brushless motor model on a 5 V supply: they exercise the code paths (conversions,
-// limits, arming, the "no sensor" temperature, the speed that reads 0 until k_e is set), they say nothing about the real motor.
+// limits, arming, the "no sensor" temperature, the speed that is exactly 0 without a valid estimate), they say nothing about the real
+// motor. The 2 % of duty the window costs on the real board is not simulated: the stand-in motor gets the commanded duty.
 //
 // Clocks. The bridge has no clock of its own: SimBridge::advance(ms) is the only thing that moves its time (10 ms per tick).
 // The app code reaches it in these places, all driven by the simulation instead of the wall clock:
@@ -87,6 +93,7 @@ public:
     uint32_t now = 0;
     double extraCurrent = 0.0;   // A added to the measured current: a fault on the power sensor line
     bool tempDelivered = true;   // ESC profile: false = the DS18B20 stops delivering
+    double windowDisagreeV = 0.0;  // DC profile: V added to the second sample of a window (the motor current had not decayed)
 
     explicit SimBridge(int p) : bench(quiet()), profile(p)
     {
@@ -155,7 +162,14 @@ private:
             raw.sum_bus = static_cast<uint32_t>(counts(t.u_bus / c.bus_divider + c.bus_offset_v)) * 40u;
             raw.sum_cur = static_cast<uint32_t>(counts(current * c.shunt_ohm + c.i_offset_v)) * 40u;
             raw.sum_emf = static_cast<uint32_t>(counts((terminal - c.emf_offset_v) / c.emf_divider)) * 40u;
+            if (windowRequested_) {  // the window the core asked for in the last tick has ended
+                raw.win_done = 1;
+                raw.win_n = 4;
+                raw.win_sum1 = static_cast<uint32_t>(counts((terminal - c.emf_offset_v) / c.emf_divider)) * raw.win_n;
+                raw.win_sum2 = static_cast<uint32_t>(counts((terminal + windowDisagreeV - c.emf_offset_v) / c.emf_divider)) * raw.win_n;
+            }
             br_bridge_tick_dc(&b, now, &raw, 0.0);
+            windowRequested_ = b.win_request != 0;
         } else {
             br_inputs in{};
             in.ina_ok = 1;
@@ -178,6 +192,7 @@ private:
     }
 
     QByteArray out_;
+    bool windowRequested_ = false;
     long ticks_ = 0;
     int carry_ = 0;
 };
@@ -264,7 +279,10 @@ void runProfile(Studio& st, int profile, bool askedChecklistBefore)
     auto name = [&tag](const QString& s) { return "real bridge logic, " + tag + ": " + s; };
     const std::atomic<bool> never{false};
     const double peak = peakCurrent(profile);
-    const double iHealthy = std::max(dc ? 0.3 : 4.0, 2.0 * peak);  // a healthy bench must not trip on its own current
+    br_config defaults;  // the firmware's own default current limit of this profile
+    if (dc) br_config_default_dcmotor(&defaults);
+    else br_config_default(&defaults);
+    const double iHealthy = std::max(defaults.i_max_a, 2.0 * peak);  // a healthy bench must not trip on its own current
     const double iTrip = 0.5 * peak;
     auto rig = [&] { return SimRig(profile, iHealthy); };
 
@@ -367,7 +385,7 @@ void runProfile(Studio& st, int profile, bool askedChecklistBefore)
         const bool noTempLine = note.contains("no temperature sensor");
         bool rpmGraded = false;
         for (const SignalGrade& g : o.grades) rpmGraded = rpmGraded || g.signal == "rpm";
-        const bool zeroLine = note.contains("The bridge reports speed 0: its back-EMF constant k_e is not set, so speed is not compared.");
+        const bool zeroLine = note.contains("The bridge reports speed 0 while driving: it has no valid speed estimate") && note.contains("Speed is not compared.");
         if (dc) {
             check(o.noTemperature && noTempLine && o.speedNotCompared && zeroLine && !rpmGraded && o.grades.size() == 2,
                   name("the run of a bench with no temperature sensor and speed 0 says so in the tab and leaves temperature and speed out of the grade"),
@@ -377,16 +395,29 @@ void runProfile(Studio& st, int profile, bool askedChecklistBefore)
                   name("the run has a temperature and a speed reading: no such line, all three signals graded"));
         }
     }
-    if (dc) {  // the speed estimate once k_e is set: compared (it is the stand-in's own k_e, so it agrees by construction)
-        SimRig r = rig();
-        r.bench->connect();
-        r.sim->b.cfg.ke_v_s_per_rad = 0.0104;
-        const ShadowOutcome o = runShadow(*r.bench, r.settings(), true, never);
-        bool rpmGraded = false;
-        for (const SignalGrade& g : o.grades) rpmGraded = rpmGraded || g.signal == "rpm";
-        check(o.error.isEmpty() && !o.speedNotCompared && rpmGraded && o.noTemperature,
-              name("with a back-EMF constant set the reported speed is compared (and the missing temperature sensor is still noted)"),
-              QString("%1 graded signals").arg(o.grades.size()));
+    if (dc) {  // speed from the coast window: with k_e set it is compared, with two disagreeing window samples it reads 0
+        auto speedRun = [&](bool ke, double disagreeV, int method) {
+            SimRig r = rig();
+            r.bench->connect();
+            if (ke) r.sim->b.cfg.ke_v_s_per_rad = 0.0104;  // the stand-in's own constant, so the estimate agrees by construction
+            r.sim->b.cfg.emf_method = method;
+            r.sim->windowDisagreeV = disagreeV;
+            return runShadow(*r.bench, r.settings(), true, never);
+        };
+        auto graded = [](const ShadowOutcome& o) {
+            for (const SignalGrade& g : o.grades)
+                if (g.signal == "rpm") return true;
+            return false;
+        };
+        const ShadowOutcome good = speedRun(true, 0.0, BR_EMF_WINDOW);
+        check(good.error.isEmpty() && !good.speedNotCompared && graded(good) && good.noTemperature,
+              name("with k_e set the coast window gives a valid speed, it is compared (and the missing temperature sensor is still noted)"), QString("%1 graded signals").arg(good.grades.size()));
+        const ShadowOutcome bad = speedRun(true, 0.5, BR_EMF_WINDOW);  // 0.5 V between the two samples, the tolerance is 0.15 V
+        st.showStudy(shadowStudy(bad, "serial bench COM5", false));
+        check(bad.error.isEmpty() && bad.speedNotCompared && !graded(bad) && bad.grades.size() == 2 && shadowTab(st) && shadowTab(st)->result().note.contains("no valid speed estimate"),
+              name("two window samples that disagree: the bridge reports speed 0, the tab says so and speed is left out of the grade"));
+        const ShadowOutcome inPwm = speedRun(true, 0.0, BR_EMF_IN_PWM);
+        check(inPwm.error.isEmpty() && !inPwm.speedNotCompared && graded(inPwm), name("the alternative method BR_EMF_IN_PWM also gives a speed that is compared"));
     }
 
     // c. the same run without keep-alive: the bridge disarms

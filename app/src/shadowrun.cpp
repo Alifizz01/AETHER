@@ -211,8 +211,9 @@ ShadowOutcome runShadow(aether::BenchInterface& bench, const ShadowSettings& s, 
             out.simRpm.push_back(r.sim_rpm);
         }
         out.noTemperature = guarded.sawNoTemp;
-        // A back-EMF speed reads 0 until the motor constant k_e is set in the firmware. Reported speed exactly 0 on every row with a
-        // current above zero is "no speed", not a measurement: it is not compared and not plotted.
+        // The back-EMF speed of the DC profile is exactly 0 whenever the bridge has no valid estimate (k_e not set, the two samples of
+        // the coast window disagree, the result is too old, not RUNNING, duty above emf_duty_max, a braking driver). Reported speed
+        // exactly 0 on every row with a current above zero is "no speed", not a measurement: it is not compared and not plotted.
         if (realTime) {
             int loaded = 0, zeroSpeed = 0;
             for (const aether::ShadowRow& r : run.rows)
@@ -281,7 +282,16 @@ StudyResult shadowStudy(const ShadowOutcome& o, const QString& benchName, bool v
         r.note = stopped + QString("Bench: %1. Model: nominal powertrain of the layer on a lab supply (config A), shadow_demo_profile, not the loaded vehicle.").arg(benchName);
     }
     if (o.noTemperature) r.note += "\nThe bench has no temperature sensor: TEMP_C reads the no-sensor value, so temperature is neither shown nor compared.";
-    if (o.speedNotCompared) r.note += "\nThe bridge reports speed 0: its back-EMF constant k_e is not set, so speed is not compared.";
+    if (o.speedNotCompared)
+        r.note += "\nThe bridge reports speed 0 while driving: it has no valid speed estimate (k_e not set, or motor current still flowing)."
+                  "\nSpeed is not compared.";
+    else if (o.real && !o.realRpm.isEmpty()) {
+        // the bridge's profile is not known to the app: say it for the DC profile, with the firmware's default window
+        br_config d;
+        br_config_default_dcmotor(&d);
+        r.note += QString("\nA bridge in the DC profile spends about %1 % of the duty on its back-EMF window (%2 ms every %3 ms): the motor gets that much less drive than commanded.")
+                      .arg(100.0 * d.emf_window_ms / d.emf_window_period_ms, 0, 'f', 0).arg(d.emf_window_ms).arg(d.emf_window_period_ms);
+    }
     if (virtualBench) r.caution = "Real series: virtual bench (emulator with deliberately offset parameters), not hardware data.";
     const QString x = "Time (s)";
     auto add = [&](const QString& title, const QString& a, const QVector<double>& ya, const QString& b = {}, const QVector<double>& yb = {}) {
