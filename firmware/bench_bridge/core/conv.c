@@ -48,9 +48,17 @@ void br_config_default(br_config *c) {
     c->vref_v = 3.3;
     c->bus_divider = 1.0;
     c->emf_divider = 1.0;
-    c->emf_duty_max = 0.70;
+    c->emf_duty_max = 0.90;
     c->on_duty_min = 0.15;
     c->pwm_hz = 20000.0;
+    c->emf_method = BR_EMF_WINDOW;
+    c->emf_window_period_ms = 100;
+    c->emf_window_ms = 2;
+    c->emf_window_tol_v = 0.15;
+    c->emf_hold_ms = 250;
+    c->emf_zero_counts = 3.0;
+    c->on_sample_div = 4;
+    c->driver_coasts = 1;
 }
 
 /* Bench v0: brushed DC motor, driver board from the parts box, 5 V (USB power bank) or about 6 V (four AA cells).
@@ -62,7 +70,7 @@ void br_config_default_dcmotor(br_config *c) {
     c->speed_source = BR_SPEED_BACKEMF;
     c->ke_v_s_per_rad = 0.0;               /* NOT SET: the back-EMF speed reads 0 rpm until the owner sets a ke he has found */
     /* limits */
-    c->i_max_a = 0.3;                      /* A. With the 1 ohm shunt that is 0.3 V of ground shift at the limit: see the shunt rule in BRIDGE.md */
+    c->i_max_a = 0.2;                      /* A. With the 1 ohm shunt that is 0.2 V of ground shift at the limit: the TB6612 data sheet allows -0.2 V on its inputs (DRV8833: -0.3 V). See the shunt rule in BRIDGE.md */
     c->v_max_v = 7.5;                      /* V. Four fresh AA cells are about 6.4 V open circuit, a USB power bank 5.0 to 5.3 V */
     c->v_min_v = 4.0;                      /* V, only while a throttle is applied. A loaded USB power bank or tired cells sag to about 4.5 V */
     c->rpm_max = 20000.0;                  /* rpm, a guess for a small toy motor, only used when a speed source is on */
@@ -76,7 +84,13 @@ void br_config_default_dcmotor(br_config *c) {
     c->vref_v = 3.3;                       /* V, nominal. Measure the 3V3 pin of the board and set it */
     c->bus_divider = 3.0;                  /* 20 kohm over 10 kohm: 9.9 V full scale, so the 7.5 V limit can be seen */
     c->emf_divider = 3.0;                  /* same divider on the motor terminal */
-    c->emf_duty_max = 0.70;                /* guess: off-time 15 us at 20 kHz, enough for a flyback to die and one conversion */
+    c->emf_duty_max = 0.90;                /* highest duty at which a back-EMF window is taken (the window itself works at any duty) */
+    c->emf_method = BR_EMF_WINDOW;         /* a window of coast, not a sample in each PWM off-time: see BRIDGE.md, "Back-EMF" */
+    c->emf_window_period_ms = 100;         /* ms between windows */
+    c->emf_window_ms = 2;                  /* ms of coast per window: 2 % of the mean duty. A guess: L * I / (U + E) of a small motor is 5 to 200 us */
+    c->emf_window_tol_v = 0.15;            /* V, guess: about ten times the ADC noise and the speed change within 1 ms */
+    c->emf_hold_ms = 250;                  /* ms, a valid estimate is used for at most this long */
+    c->emf_zero_counts = 3.0;              /* counts, guess: the clamp reads 0 to 2 */
     c->on_duty_min = 0.15;                 /* guess: on-time 7.5 us at 20 kHz, one conversion of current then bus voltage */
     c->pwm_hz = 20000.0;
     c->i_report_scaled = 0;
@@ -88,8 +102,10 @@ void br_config_default_dcmotor(br_config *c) {
 void br_dc_driver_preset(br_config *c, int family) {
     c->dir1_rest = c->dir2_rest = c->en_rest = 0;
     c->dir1_run = c->dir2_run = c->en_run = 0;
+    c->driver_coasts = 1;
     switch (family) {
-        case BR_DRV_L9110:   /* PWM -> A-IA, dir1 -> A-IB held low. dir2 and en unused */
+        case BR_DRV_L9110:   /* PWM -> A-IA, dir1 -> A-IB held low. dir2 and en unused. IA = IB = low gives OA = OB = low in the data sheet: a BRAKE, no coast state */
+            c->driver_coasts = 0;
             break;
         case BR_DRV_L298N:   /* PWM -> ENA (jumper removed), dir1 -> IN1 high, dir2 -> IN2 low. en unused */
             c->dir1_run = 1;
@@ -200,6 +216,8 @@ double br_dc_current_a(double counts, const br_config *c) {
 }
 
 double br_dc_motor_v(double counts, const br_config *c) {
+    /* at or below emf_zero_counts the pin is clamped at the driver's diode: no information, and the offset must not be added to it */
+    if (!(counts > c->emf_zero_counts)) return 0.0;
     return br_adc_volts(counts, c->vref_v) * c->emf_divider + c->emf_offset_v;
 }
 
@@ -221,4 +239,49 @@ uint32_t br_duty_to_compare(double duty, uint32_t period_ticks) {
     if (!(duty > 0.0)) return 0;                 /* nan and negative */
     if (duty >= 1.0) return period_ticks;
     return (uint32_t)(duty * (double)period_ticks + 0.5);
+}
+
+/* ------------------------------------------------------------------ DC profile sampling plan */
+void br_sampler_init(br_sampler *s) { memset(s, 0, sizeof *s); }
+
+br_plan br_sampler_event(br_sampler *s, const br_config *c, int request, int *started) {
+    br_plan p = {0, 0, 0};
+    *started = 0;
+    if (!s->active && request && c->emf_method == BR_EMF_WINDOW && c->driver_coasts) {
+        double w = (double)c->emf_window_ms * c->pwm_hz / 1000.0 + 0.5;
+        if (!(w >= 4.0)) w = 4.0;
+        if (w > 100000.0) w = 100000.0;
+        s->win_total = (uint32_t)w;
+        s->ev = 0;
+        s->active = 1;
+        *started = 1;
+    }
+    if (s->active) {
+        /* events 0 .. W-1 write compare 0 (loaded one event later: the periods 1 .. W are off). Event W writes the commanded
+         * compare again, but its own period is still off: the second terminal sample is taken there, and no current sample in
+         * any event of the window, because the periods of the window have no on-time. */
+        if (s->ev < s->win_total) {
+            p.output_off = 1;
+            if (s->ev == s->win_total / 2u) p.sample_win = 1;
+        } else {
+            p.sample_win = 2;
+            s->active = 0;
+        }
+        s->ev++;
+        s->div = 0;
+        s->off_armed = 0;
+        return p;
+    }
+    if (++s->div >= c->on_sample_div) {
+        s->div = 0;
+        p.sample_on = 1;
+        s->off_armed = c->emf_method == BR_EMF_IN_PWM;
+    }
+    return p;
+}
+
+int br_sampler_cc1(br_sampler *s) {
+    if (!s->off_armed) return 0;
+    s->off_armed = 0;
+    return 1;
 }

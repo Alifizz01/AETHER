@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -934,7 +935,7 @@ void test_dc_conversions() {
     CHECK(d.profile == BR_PROFILE_DCMOTOR && d.temp_sensor_present == 0 && d.speed_source == BR_SPEED_BACKEMF);
     CHECK(d.ke_v_s_per_rad == 0.0);                                  // not set: no invented speed
     CHECK(d.shunt_ohm == 1.0 && d.pwm_hz == 20000.0 && d.vref_v == 3.3 && d.bus_divider == 3.0 && d.emf_divider == 3.0);
-    CHECK(d.i_max_a * d.shunt_ohm <= 0.3 + 1e-12);                   // the ground shift rule of BRIDGE.md: I_max * R_shunt <= 0.3 V
+    CHECK(d.i_max_a * d.shunt_ohm <= 0.2 + 1e-12);                   // the ground shift rule of BRIDGE.md: I_max * R_shunt <= 0.2 V (TB6612 inputs: -0.2 V at most)
     CHECK(d.v_max_v > d.v_min_v && d.v_max_v < 3.3 * d.bus_divider); // the over-voltage limit is inside the ADC range
     br_config e;
     br_config_default(&e);
@@ -987,6 +988,7 @@ void test_dc_outputs() {
     for (int fam = 0; fam < 4; ++fam) {
         br_dc_driver_preset(&c, fam);
         CHECK(c.dir1_rest == 0 && c.dir2_rest == 0 && c.en_rest == 0);
+        CHECK(c.driver_coasts == (fam == BR_DRV_L9110 ? 0 : 1));   // the L9110 data sheet has no high-impedance state: it brakes
         br_dc_outputs(&c, 0, &lv);
         CHECK(lv.pwm_active == 0 && lv.dir1 == 0 && lv.dir2 == 0 && lv.en == 0);   // undriven
     }
@@ -1078,6 +1080,10 @@ struct SimDc {
     std::vector<std::string> replies;
     SimDc() {
         br_bridge_init_profile(&b, 0, 16.0, BR_PROFILE_DCMOTOR);
+        // the checks that use SimDc were written for a terminal sample in every PWM off-time (BR_EMF_IN_PWM, which stays as an alternative):
+        // they keep that method. The window method has its own tests (HalSim).
+        b.cfg.emf_method = BR_EMF_IN_PWM;
+        b.cfg.emf_duty_max = 0.70;
         raw = raw_counts(2048, 100, 1000);   // 4.95 V, 0.081 A, 2.42 V at the motor terminal
     }
     int feed(const std::string& bytes) {
@@ -1332,7 +1338,7 @@ void test_dc_random() {
             }
             CHECK(b.sup.out >= 0.0 && b.sup.out <= b.cfg.duty_max);
             // the back-EMF flag follows the duty of the tick that just ended
-            const bool want_valid = s.raw.faults == 0 && s.raw.n_off > 0 && out_before <= b.cfg.emf_duty_max;
+            const bool want_valid = b.cfg.driver_coasts && s.raw.faults == 0 && s.raw.n_off > 0 && out_before <= b.cfg.emf_duty_max;
             CHECK((b.emf_valid != 0) == want_valid);
             if (!want_valid) ++emf_invalid;
             // the answers: one per command, all parse, no temperature is invented, status matches
@@ -1529,6 +1535,459 @@ void test_random() {
     CHECK(st.limited_ticks > 10000 && st.unlimited_running > 10000);   // both sides of the 1024 bit are exercised
 }
 
+// ------------------------------------------------------------------------------ 3e. back-EMF measurement window (DC profile)
+// The sampling plan of the hardware interrupt, run on the PC: br_sampler_event is the code the interrupt calls.
+void test_sampler() {
+    br_config c;
+    br_config_default_dcmotor(&c);
+    br_sampler s;
+    br_sampler_init(&s);
+    int started = 0;
+    // no request: no window, one on-time sample in on_sample_div periods, nothing else
+    long on = 0, off = 0, win = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const br_plan p = br_sampler_event(&s, &c, 0, &started);
+        on += p.sample_on;
+        off += p.output_off;
+        win += p.sample_win;
+        CHECK(!started);
+    }
+    CHECK(on == 250 && off == 0 && win == 0);
+    // a request starts exactly one window of emf_window_ms * pwm_hz / 1000 = 40 events: output off in events 0 .. 39, first terminal sample
+    // in event 20 (half), second in event 40 (the end, where the commanded compare is written again), no current sample in events 0 .. 40
+    const int W = static_cast<int>(c.emf_window_ms * c.pwm_hz / 1000.0 + 0.5);
+    CHECK(W == 40);
+    long starts = 0, outs = 0, s1 = 0, s2 = 0, on_in_window = 0, on_after = 0;
+    int first_s1 = -1, first_s2 = -1, first_on_after = -1;
+    for (int ev = 0; ev <= W + 10; ++ev) {
+        const int req = ev == 0 || ev == 5;   // the second request arrives while the window runs and must not start another
+        const br_plan p = br_sampler_event(&s, &c, req, &started);
+        starts += started;
+        outs += p.output_off;
+        if (p.sample_win == 1) { ++s1; first_s1 = ev; }
+        if (p.sample_win == 2) { ++s2; first_s2 = ev; }
+        if (ev <= W) on_in_window += p.sample_on;
+        else if (p.sample_on) { ++on_after; if (first_on_after < 0) first_on_after = ev; }
+    }
+    CHECK(starts == 1 && outs == W && s1 == 1 && s2 == 1 && first_s1 == W / 2 && first_s2 == W);
+    CHECK(on_in_window == 0);                                  // the window is left out of the current and bus voltage samples
+    CHECK(on_after >= 2 && first_on_after == W + static_cast<int>(c.on_sample_div));   // and they resume after the window, on the usual decimation
+    CHECK(!s.active);
+    // the alternative method has no window, and a driver that brakes has none either
+    br_config alt = c;
+    alt.emf_method = BR_EMF_IN_PWM;
+    br_sampler_init(&s);
+    long cc1 = 0;
+    for (int i = 0; i < 100; ++i) {
+        const br_plan p = br_sampler_event(&s, &alt, 1, &started);
+        CHECK(!started && !p.output_off && !p.sample_win);
+        if (p.sample_on) cc1 += br_sampler_cc1(&s);
+        CHECK(br_sampler_cc1(&s) == 0);                        // one terminal sample per sampled period at most
+    }
+    CHECK(cc1 == 25);
+    br_config brake = c;
+    brake.driver_coasts = 0;
+    br_sampler_init(&s);
+    for (int i = 0; i < 100; ++i) {
+        const br_plan p = br_sampler_event(&s, &brake, 1, &started);
+        CHECK(!started && !p.output_off && !p.sample_win);
+    }
+    // a different window length
+    br_config c4 = c;
+    c4.emf_window_ms = 5;
+    br_sampler_init(&s);
+    long outs4 = 0;
+    for (int i = 0; i < 200; ++i) outs4 += br_sampler_event(&s, &c4, i == 0, &started).output_off;
+    CHECK(outs4 == 100);
+}
+
+// A discrete RL motor with a back-EMF, in the TEST only. A constant speed (a stand-in for a heavy rotor over 2 ms), so that the voltage of the
+// terminal OUT1 relative to ground over the PWM and over the window can be computed with 1 us steps:
+//   driven:            the bridge puts U_supply across the motor
+//   off, current > 0:  fast decay through the bridge diodes, OUT1 sits one diode drop below ground, the motor sees -(U_supply + 2 U_d)
+//   off, current = 0:  the terminal shows the back-EMF E, minus the drop of the diode that clamps the other terminal
+//   L di/dt = u - E - R i                 (i never below 0: the diodes block)
+struct RlMotor {
+    double R = 5.0, L = 0.2e-3, ke = 0.005, omega = 200.0, vs = 5.0, vd = 0.5, i = 0.0;
+    double step(bool on) {   // one microsecond; returns the voltage at OUT1
+        const double dt = 1e-6, e = ke * omega;
+        if (on) {
+            i += (vs - e - R * i) / L * dt;
+            if (i < 0.0) i = 0.0;
+            return vs;
+        }
+        if (i > 0.0) {
+            const double inew = i + (-(vs + 2.0 * vd) - e - R * i) / L * dt;
+            i = inew > 0.0 ? inew : 0.0;
+            return -vd;
+        }
+        return e - vd;
+    }
+};
+
+// The hardware as far as the core can see it: the PWM timer, the sampling interrupt (br_sampler_event), the ADC, and the motor.
+struct HalSim {
+    br_bridge b;
+    RlMotor m;
+    br_sampler smp;
+    br_adc_raw acc{};
+    uint32_t now = 0, preload = 0, shadow = 0, target = 0, first_sum = 0;
+    bool win_pending = false;
+    long windows_started = 0, windows_done = 0, windows_while_not_running = 0, on_in_window = 0, pulses_in_window = 0, driven_in_window = 0;
+    long windows_requested_not_running = 0, ticks = 0;
+    std::vector<std::string> replies;
+    std::vector<double> i_ticks, rpm_ticks;
+    std::vector<int> win_tick;
+    explicit HalSim(const RlMotor& motor) : m(motor) {
+        br_bridge_init_profile(&b, 0, 16.0, BR_PROFILE_DCMOTOR);
+        b.cfg.ke_v_s_per_rad = 0.005;
+        b.cfg.emf_offset_v = 0.5;        // the diode drop of the model: with it the estimate is exact
+        b.cfg.i_max_a = 2.0;
+        b.cfg.duty_max = 0.95;           // a drive at 0.9: with fast decay a current only builds up above about (U + 2 Ud + E) / (2 U + 2 Ud) = 0.64
+        b.cfg.emf_duty_max = 0.95;
+        b.cfg.rise_step = 0.05;
+        br_sampler_init(&smp);
+    }
+    static uint32_t counts(double adc_volts, const br_config& c) {
+        const double v = std::round(adc_volts / c.vref_v * BR_ADC_FULL_SCALE);
+        return static_cast<uint32_t>(v < 0.0 ? 0.0 : (v > BR_ADC_FULL_SCALE ? BR_ADC_FULL_SCALE : v));
+    }
+    void period() {
+        const br_config& c = b.cfg;
+        const bool was_active = smp.active != 0;
+        const uint32_t ev_before = smp.ev;
+        int started = 0;
+        const br_plan p = br_sampler_event(&smp, &c, win_pending, &started);
+        if (started) {
+            win_pending = false;
+            ++windows_started;
+            if (b.sup.state != BR_RUNNING) ++windows_while_not_running;
+        }
+        shadow = preload;                                  // the preloaded compare value is loaded at the update event
+        preload = p.output_off ? 0u : target;
+        const bool in_win = was_active || started;
+        const uint32_t period_ticks = br_pwm_period_ticks(&c);
+        const int steps = static_cast<int>(period_ticks / 16u);   // us per period
+        const int on_us = b.dc.pwm_active ? static_cast<int>(shadow / 16u) : 0;
+        if (in_win && ev_before >= 1 && ev_before <= smp.win_total && shadow != 0) ++pulses_in_window;   // the periods 1 .. W must have no pulse
+        std::vector<double> term(static_cast<size_t>(steps)), cur(static_cast<size_t>(steps));
+        for (int k = 0; k < steps; ++k) {
+            term[static_cast<size_t>(k)] = m.step(k < on_us);
+            cur[static_cast<size_t>(k)] = m.i;
+            if (in_win && ev_before >= 1 && ev_before <= smp.win_total && k < on_us) ++driven_in_window;
+        }
+        if (p.sample_on) {
+            if (in_win) ++on_in_window;
+            acc.n_on++;
+            acc.sum_cur += counts(cur[1] * c.shunt_ohm + c.i_offset_v, c);
+            acc.sum_bus += counts(m.vs / c.bus_divider + c.bus_offset_v, c);
+        }
+        if (p.sample_win) {
+            uint32_t sum = 0;
+            for (int k = 0; k < 4; ++k) sum += counts(term[static_cast<size_t>(1 + 5 * k)] / c.emf_divider, c);   // 4 conversions at +1, +6, +11, +16 us
+            if (p.sample_win == 1) {
+                first_sum = sum;
+            } else {
+                acc.win_sum1 = first_sum;
+                acc.win_sum2 = sum;
+                acc.win_n = 4;
+                acc.win_done = 1;
+            }
+        }
+    }
+    void send(const std::string& bytes) {
+        for (unsigned char ch : bytes) br_bridge_feed(&b, ch, now);
+    }
+    void tick() {
+        const uint32_t periods = static_cast<uint32_t>(b.cfg.pwm_hz / 100.0);   // 10 ms
+        for (uint32_t k = 0; k < periods; ++k) period();
+        now += 10;
+        ++ticks;
+        const bool done = acc.win_done != 0;
+        if (done) { ++windows_done; win_tick.push_back(static_cast<int>(ticks)); }
+        br_bridge_tick_dc(&b, now, &acc, 0.0);
+        acc = br_adc_raw{};
+        if (b.win_request && b.sup.state != BR_RUNNING) ++windows_requested_not_running;
+        target = b.dc.pwm_active ? b.pwm_compare : 0u;
+        if (b.win_request) win_pending = true;
+        if (!b.dc.pwm_active) win_pending = false;
+        i_ticks.push_back(b.meas.i_dc_a);
+        rpm_ticks.push_back(b.meas.rpm);
+        char buf[BR_TLM_MAX];
+        for (size_t n; (n = br_bridge_reply(&b, buf, sizeof buf)) > 0;) replies.emplace_back(buf, n);
+    }
+    // one command per 100 ms for ms milliseconds
+    void run(double duty, int ms) {
+        for (int t = 0; t < ms; t += 100) { send(aether::encode_ascii_command(duty, 5.0)); for (int k = 0; k < 10; ++k) tick(); }
+    }
+    void arm() { run(0.0, 100); run(0.0, static_cast<int>(b.cfg.arm_hold_ms) + 200); }
+};
+
+const double kRpmAt200 = 200.0 * 60.0 / 6.283185307179586;   // 1909.86 rpm at 200 rad/s: E = 1.0 V at k_e = 0.005
+
+void test_window_physics() {
+    // the decay time of the current after the drive is switched off: t = (L / R) ln((U + 2 Ud + E + R I) / (U + 2 Ud + E)), from L di/dt = -(U + 2 Ud + E + R i)
+    // I = 0.58 A (the model at duty 0.9), U = 5 V, Ud = 0.5 V, E = 1.0 V, R = 5 ohm: 0.2 mH decays in 14 us, 10 mH in 0.69 ms, 200 mH in 13.9 ms
+    auto decay_us = [](double L) { return 1e6 * (L / 5.0) * std::log((5.0 + 1.0 + 1.0 + 5.0 * 0.58) / (5.0 + 1.0 + 1.0)); };
+    CHECK(std::fabs(decay_us(10e-3) - 693.0) < 3.0);
+    CHECK(std::fabs(decay_us(0.2e-3) - 13.9) < 0.3);
+    CHECK(std::fabs(decay_us(200e-3) - 13860.0) < 60.0);
+
+    // (1) a short inductance (0.2 mH, decay 14 us): both samples of every window agree, and the estimate equals E / k_e within the tolerance
+    {
+        HalSim h{RlMotor{}};
+        h.arm();
+        h.run(0.9, 2500);
+        CHECK(h.b.sup.state == BR_RUNNING && h.b.sup.status == 0);
+        CHECK(h.windows_done >= 20 && h.windows_started == h.windows_done);
+        int good = 0, checked = 0;
+        for (size_t t = h.rpm_ticks.size() - 100; t < h.rpm_ticks.size(); ++t) {   // the last second
+            ++checked;
+            if (std::fabs(h.rpm_ticks[t] - kRpmAt200) <= 0.01 * kRpmAt200) ++good;
+        }
+        CHECK(good == checked);
+        CHECK(std::fabs(h.b.emf_v - 1.0) < 0.02 && h.b.emf_valid == 1);
+        CHECK(std::fabs(aether::decode_ascii_telemetry(h.replies.back()).rpm - kRpmAt200) <= 0.01 * kRpmAt200 + 0.05);
+        // (4) the window is left out of the current average: the on-time current of a tick with a window equals that of its neighbours
+        CHECK(h.on_in_window == 0);
+        double ref = 0.0;
+        for (size_t t = h.i_ticks.size() - 100; t < h.i_ticks.size(); ++t) ref += h.i_ticks[t] / 100.0;
+        CHECK(ref > 0.0);   // not an absolute value: 2 us after the rising edge the current of this short inductance is still rising (see BRIDGE.md)
+        int window_ticks_in_range = 0, in_range = 0;
+        for (int wt : h.win_tick) {
+            if (wt < static_cast<int>(h.i_ticks.size()) - 100) continue;
+            ++window_ticks_in_range;
+            if (std::fabs(h.i_ticks[static_cast<size_t>(wt - 1)] - ref) < 0.03 * ref) ++in_range;
+        }
+        CHECK(window_ticks_in_range >= 8 && in_range == window_ticks_in_range);
+        // (3) while the window runs the output is undriven: no pulse in the periods of any window
+        CHECK(h.pulses_in_window == 0 && h.driven_in_window == 0);
+    }
+    // (2) a long inductance (10 mH, decay 0.69 ms) with a short window (1 ms): the first sample (at 0.5 ms) still sees the clamp, the second does not,
+    //     the samples disagree, the estimate is invalid and the reported speed is exactly 0 in every tick
+    {
+        RlMotor lm;
+        lm.L = 10e-3;
+        HalSim h{lm};
+        h.b.cfg.emf_window_ms = 1;
+        h.arm();
+        h.run(0.9, 2500);
+        CHECK(h.b.sup.state == BR_RUNNING && h.windows_done >= 20);
+        bool all_zero = true;
+        for (size_t t = h.rpm_ticks.size() - 150; t < h.rpm_ticks.size(); ++t) all_zero = all_zero && h.rpm_ticks[t] == 0.0;
+        CHECK(all_zero && h.b.emf_valid == 0);
+        CHECK(aether::decode_ascii_telemetry(h.replies.back()).rpm == 0.0);
+    }
+    // the same motor with the default window of 2 ms: both samples are after the decay, the estimate is valid
+    {
+        RlMotor lm;
+        lm.L = 10e-3;
+        HalSim h{lm};
+        h.arm();
+        h.run(0.9, 2500);
+        CHECK(h.b.emf_valid == 1 && std::fabs(h.b.emf_v - 1.0) < 0.02);
+        CHECK(std::fabs(h.rpm_ticks.back() - kRpmAt200) <= 0.01 * kRpmAt200);
+    }
+    // an inductance so long that even 2 ms are not enough (200 mH, decay 13.9 ms): both samples sit at the clamp, no information: invalid, RPM 0
+    {
+        RlMotor lm;
+        lm.L = 200e-3;
+        HalSim h{lm};
+        h.arm();
+        h.run(0.9, 3000);
+        CHECK(h.windows_done >= 20 && h.b.emf_valid == 0 && h.rpm_ticks.back() == 0.0);
+    }
+    // the motor turns the other way: the terminal sits below ground, the clamp reads 0, invalid, RPM 0
+    {
+        RlMotor lm;
+        lm.omega = -200.0;
+        HalSim h{lm};
+        h.arm();
+        h.run(0.9, 2000);
+        CHECK(h.windows_done >= 10 && h.b.emf_valid == 0 && h.rpm_ticks.back() == 0.0);
+    }
+    // no coast state (the L9110 data sheet): no window is ever requested and RPM is 0
+    {
+        HalSim h{RlMotor{}};
+        br_dc_driver_preset(&h.b.cfg, BR_DRV_L9110);
+        h.arm();
+        h.run(0.5, 2000);
+        CHECK(h.windows_started == 0 && h.rpm_ticks.back() == 0.0 && h.b.sup.state == BR_RUNNING);
+    }
+    // k_e not set: no window (it would cost 2 % of the duty for nothing) and RPM 0
+    {
+        HalSim h{RlMotor{}};
+        h.b.cfg.ke_v_s_per_rad = 0.0;
+        h.arm();
+        h.run(0.5, 1500);
+        CHECK(h.windows_started == 0 && h.rpm_ticks.back() == 0.0);
+    }
+    // a duty above emf_duty_max: no window, the estimate lapses after emf_hold_ms and RPM is 0; below it the windows come back
+    {
+        HalSim h{RlMotor{}};
+        h.b.cfg.emf_duty_max = 0.6;
+        h.arm();
+        h.run(0.5, 1500);
+        CHECK(h.b.emf_valid == 1);
+        const long before = h.windows_started;
+        h.run(0.9, 1500);
+        CHECK(h.b.sup.out == 0.9 && h.windows_started - before <= 2);       // at most the windows of the ramp through 0.6 on the way up
+        CHECK(h.b.emf_valid == 0 && h.rpm_ticks.back() == 0.0);
+        h.run(0.4, 1500);
+        CHECK(h.b.emf_valid == 1 && std::fabs(h.rpm_ticks.back() - kRpmAt200) <= 0.01 * kRpmAt200);
+    }
+    // (3) the window never runs while the bridge is not RUNNING, and the motor is undriven then: link time out, trip, disarmed
+    {
+        HalSim h{RlMotor{}};
+        h.arm();
+        h.run(0.5, 1500);
+        CHECK(h.b.emf_valid == 1);
+        int guard = 0;
+        while (h.b.sup.state == BR_RUNNING && guard++ < 200) h.tick();   // no command: after 500 ms the bridge disarms, the motor is undriven in that tick
+        const long started_running = h.windows_started;
+        CHECK(h.b.sup.state == BR_DISARMED && h.b.dc.pwm_active == 0 && h.target == 0 && h.b.win_request == 0);
+        for (int k = 0; k < 100; ++k) h.tick();
+        CHECK(h.b.emf_valid == 0 && h.rpm_ticks.back() == 0.0);
+        CHECK(h.windows_started == started_running);                         // not one more while disarmed
+        CHECK(h.windows_requested_not_running == 0);
+    }
+    {
+        HalSim h{RlMotor{}};
+        h.arm();
+        h.run(0.5, 1500);
+        // a trip while a window may be running: raise the load current beyond the limit
+        h.b.cfg.i_max_a = 0.001;
+        h.run(0.5, 300);
+        CHECK(h.b.sup.state == BR_TRIPPED);
+        const long started = h.windows_started;
+        for (int k = 0; k < 100; ++k) h.tick();
+        CHECK(h.windows_started == started && h.windows_while_not_running == 0 && h.windows_requested_not_running == 0);
+        CHECK(h.rpm_ticks.back() == 0.0 && h.b.dc.pwm_active == 0);
+    }
+}
+
+// The same core against random raw values from the window method: the invariants of the new fields. No physics, the numbers are noise.
+void test_dc_random_window() {
+    std::mt19937_64 rng(31337);
+    auto u01 = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); };
+    long requests = 0, valid_ticks = 0, zero_ticks = 0;
+    for (int q = 0; q < 100; ++q) {
+        br_bridge b;
+        br_bridge_init_profile(&b, 0, 16.0, BR_PROFILE_DCMOTOR);
+        br_dc_driver_preset(&b.cfg, q % 4);
+        b.cfg.ke_v_s_per_rad = (q % 3 == 0) ? 0.0 : 0.004;
+        uint32_t now = static_cast<uint32_t>(rng());
+        int silence = 0;
+        for (int t = 0; t < 3000; ++t) {
+            now += 10;
+            if (silence > 0) --silence;
+            else {
+                if (u01() < 0.004) silence = 1 + static_cast<int>(rng() % 90);
+                if (u01() < 0.3) {
+                    const double pick = u01();
+                    const std::string cmd = aether::encode_ascii_command(pick < 0.3 ? 0.0 : (pick < 0.6 ? u01() : u01() * b.cfg.duty_max), 5.0);
+                    for (unsigned char ch : cmd) br_bridge_feed(&b, ch, now);
+                }
+            }
+            br_adc_raw raw = raw_counts(2040 + static_cast<uint32_t>(rng() % 20), 60 + static_cast<uint32_t>(rng() % 20), 0, 40 + static_cast<uint32_t>(rng() % 20), 0);
+            if (u01() < 0.15) {                                  // a window ended: two samples, mostly agreeing, sometimes not, sometimes at the clamp
+                raw.win_done = 1;
+                raw.win_n = 4;
+                const uint32_t base = static_cast<uint32_t>(rng() % 3000);
+                const double kind = u01();
+                raw.win_sum1 = 4 * base;
+                raw.win_sum2 = kind < 0.6 ? 4 * (base + static_cast<uint32_t>(rng() % 6)) : (kind < 0.8 ? 4 * (base + 400) : 0u);
+            }
+            if (u01() < 0.01) raw.faults = 1;
+            const br_state before = b.sup.state;
+            const double valid_before = b.emf_valid;
+            (void)valid_before;
+            br_bridge_tick_dc(&b, now, &raw, 0.0);
+            // a window is requested only while RUNNING, only for a driver that coasts, only with k_e set, and the pins are undriven otherwise
+            if (b.win_request) {
+                ++requests;
+                CHECK(b.sup.state == BR_RUNNING && b.cfg.driver_coasts && b.cfg.ke_v_s_per_rad > 0.0 && b.sup.out <= b.cfg.emf_duty_max);
+            }
+            if (b.sup.state != BR_RUNNING) CHECK(b.dc.pwm_active == 0 && b.pwm_compare == 0 && b.dc.dir1 == 0 && b.dc.dir2 == 0 && b.dc.en == 0 && b.win_request == 0);
+            // a valid estimate needs a RUNNING bridge before the tick, a coasting driver and k_e; otherwise the speed of this tick was exactly 0
+            if (before != BR_RUNNING || !b.cfg.driver_coasts || b.cfg.ke_v_s_per_rad == 0.0) CHECK(b.meas.rpm == 0.0);
+            if (b.emf_valid) { ++valid_ticks; CHECK(before == BR_RUNNING && b.cfg.driver_coasts); }
+            if (b.meas.rpm == 0.0) ++zero_ticks;
+            // never a stale value: invalid means RPM 0 in this tick
+            if (!b.emf_valid) CHECK(b.meas.rpm == 0.0);
+            CHECK(b.meas.rpm >= 0.0 && !std::isnan(b.meas.rpm));
+            ++g_random_steps;
+        }
+    }
+    std::printf("  DC window path: %ld windows requested, %ld ticks with a valid estimate, %ld ticks with RPM 0\n", requests, valid_ticks, zero_ticks);
+    CHECK(requests > 500 && valid_ticks > 5000 && zero_ticks > 50000);
+}
+
+// What the core accepts as the result of a window: two samples that agree within the tolerance, after a request, while RUNNING.
+void test_window_acceptance() {
+    auto rig = []() {
+        auto s = std::make_unique<SimDc>();
+        s->b.cfg.emf_method = BR_EMF_WINDOW;
+        s->b.cfg.emf_duty_max = 0.9;
+        s->b.cfg.ke_v_s_per_rad = 0.005;
+        s->arm();
+        return s;
+    };
+    auto until_request = [](SimDc& s) {
+        for (int k = 0; k < 40 && !s.b.win_request; ++k) { if (k % 10 == 0) s.feed(aether::encode_ascii_command(0.0, 5.0)); s.tick(); }
+        return s.b.win_request != 0;
+    };
+    // agreeing samples (800 and 806 counts: 6 counts = 0.014 V x 3 = 0.04 V, inside 0.15 V): valid, the mean is used
+    {
+        auto s = rig();
+        CHECK(until_request(*s));
+        s->raw.win_done = 1; s->raw.win_n = 4; s->raw.win_sum1 = 4 * 800; s->raw.win_sum2 = 4 * 806;
+        s->feed(aether::encode_ascii_command(0.0, 5.0));
+        s->tick();
+        // 803 counts: 803 * 3.3 / 4095 * 3 = 1.9413 V
+        CHECK(s->b.emf_valid == 1 && std::fabs(s->b.emf_v - 1.9413) < 1e-3);
+        CHECK(std::fabs(s->b.meas.rpm - 1.9413 / 0.005 * 60.0 / 6.283185307) < 0.1);
+    }
+    // disagreeing samples (800 and 900 counts: 0.73 V apart), both above the clamp: invalid, RPM exactly 0
+    {
+        auto s = rig();
+        CHECK(until_request(*s));
+        s->raw.win_done = 1; s->raw.win_n = 4; s->raw.win_sum1 = 4 * 800; s->raw.win_sum2 = 4 * 900;
+        s->feed(aether::encode_ascii_command(0.0, 5.0));
+        s->tick();
+        CHECK(s->b.emf_valid == 0 && s->b.meas.rpm == 0.0);
+    }
+    // a result that nobody asked for (no request pending): ignored
+    {
+        auto s = rig();
+        CHECK(until_request(*s));
+        s->raw.win_done = 1; s->raw.win_n = 4; s->raw.win_sum1 = 4 * 800; s->raw.win_sum2 = 4 * 800;
+        s->feed(aether::encode_ascii_command(0.0, 5.0));
+        s->tick();                                  // accepted: it was asked for
+        CHECK(s->b.emf_valid == 1);
+        s->tick();                                  // the same result again, nothing was requested in between
+        s->raw.win_done = 1;
+        s->feed(aether::encode_ascii_command(0.0, 5.0));
+        s->tick();
+        CHECK(s->b.win_expected == 0 && s->b.emf_valid == 0 && s->b.meas.rpm == 0.0);
+    }
+    // an estimate lapses after emf_hold_ms without a new window: RPM 0
+    {
+        auto s = rig();
+        CHECK(until_request(*s));
+        s->raw.win_done = 1; s->raw.win_n = 4; s->raw.win_sum1 = 4 * 800; s->raw.win_sum2 = 4 * 800;
+        s->feed(aether::encode_ascii_command(0.0, 5.0));
+        s->tick();
+        s->raw.win_done = 0;
+        CHECK(s->b.emf_valid == 1 && s->b.meas.rpm > 0.0);
+        for (int k = 0; k < 24; ++k) { if (k % 10 == 0) s->feed(aether::encode_ascii_command(0.0, 5.0)); s->tick(); }   // 240 ms: inside the hold of 250 ms
+        CHECK(s->b.emf_valid == 1 && s->b.meas.rpm > 0.0);
+        for (int k = 0; k < 3; ++k) { if (k == 0) s->feed(aether::encode_ascii_command(0.0, 5.0)); s->tick(); }
+        // the window of these ticks would have been requested at 100 ms: nobody answers it, so it lapses
+        CHECK(s->b.emf_valid == 0 && s->b.meas.rpm == 0.0);
+    }
+}
+
 // ------------------------------------------------------------------------------ 5. conversions
 void test_conversions() {
     CHECK(br_duty_to_ticks(0.5, 1000, 2000, 1) == 1500);
@@ -1644,6 +2103,10 @@ int main() {
     test_temperature_none_value();
     test_dc_bridge();
     test_dc_random();
+    test_sampler();
+    test_window_physics();
+    test_window_acceptance();
+    test_dc_random_window();
     test_conversions();
     std::printf("checks: %ld, random steps: %ld, failed: %ld\n", g_checks, g_random_steps, g_failed);
     if (g_failed != 0) {

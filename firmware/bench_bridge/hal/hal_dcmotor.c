@@ -2,14 +2,18 @@
  *
  *   timer period (50 us at 20 kHz)
  *   |<-------- on-time ------->|<--------- off-time (driver coasts) --------->|
- *   update event: ADC current, then bus voltage           compare 1, near the end: ADC motor terminal (back-EMF)
+ *   update event: ADC current, then bus voltage
  *
- * One interrupt of the PWM timer does both: the update event at the start of the period (the PWM pin goes high there when
- * the compare value is above 0) samples the current and the bus voltage, the compare-1 event shortly before the end of the
- * period samples the motor terminal. Only one period in DC_ADC_EVERY_N_PERIODS is sampled, to keep the CPU load low.
- * The core (br_bridge_tick_dc) decides from the duty whether the on-time and the off-time were long enough to trust them.
+ * One interrupt of the PWM timer (TIM5) per PWM period does everything, following the plan of br_sampler_event (core/conv.c, tested
+ * on the PC against a simulated motor):
+ *   - most periods: nothing, one in on_sample_div: current and bus voltage right after the pin went high (the on-time),
+ *   - BR_EMF_WINDOW: when the core asks for a window the interrupt writes compare 0 for the length of the window (the output is off,
+ *     the driver coasts) and samples the motor terminal twice, at half and at the end of the window. No on-time sample is taken in
+ *     any period of the window, so the window cannot pull the current average down.
+ *   - BR_EMF_IN_PWM (alternative): a sample of the terminal near the end of a PWM off-time, at the compare-1 event.
+ * The core (br_bridge_tick_dc) decides from the numbers whether they are valid.
  *
- * NOT RUN ON THE CHIP. Register values marked "verify against RM0090" are from memory. */
+ * NOT RUN ON THE CHIP. The register offsets and bit names are checked against ST's SVD by verify/check_hw_facts.py; the timing is not. */
 #include "../pins.h"
 #include "hal.h"
 
@@ -18,11 +22,6 @@
 #define T       PIN_DC_PWM_TIM
 #define CH      PIN_DC_PWM_CH
 #define CCR     TIM_CCR(T, CH)
-#define SR_UIF   (1u << 0)
-#define SR_CC1IF (1u << 1)
-#define CR2_ADON    (1u << 0)
-#define CR2_SWSTART (1u << 30)
-#define ADC_SR_EOC  (1u << 1)
 
 static void pin_level(uint32_t port, uint32_t pin, int level) {
     GPIO_BSRR(port) = level ? (1u << pin) : (1u << (pin + 16u));
@@ -34,7 +33,7 @@ static void pin_mode(uint32_t port, uint32_t pin, uint32_t mode) {
 /* All four output pins low and plain outputs: the motor is undriven in every driver family. */
 static void all_undriven(void) {
     pin_level(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, 0);
-    pin_mode(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, 1);
+    pin_mode(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, GPIO_MODE_OUT);
     pin_level(PIN_DC_DIR1_PORT, PIN_DC_DIR1_PIN, 0);
     pin_level(PIN_DC_DIR2_PORT, PIN_DC_DIR2_PIN, 0);
     pin_level(PIN_DC_EN_PORT, PIN_DC_EN_PIN, 0);
@@ -43,10 +42,10 @@ static void all_undriven(void) {
 void out_safe_start(void) {
     /* Registers only: this runs before .data and .bss are set up. The output data registers reset to 0, so each pin
      * goes low in the same write that makes it an output. */
-    hal_gpio_config(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, 1, 0, 0, 0);
-    hal_gpio_config(PIN_DC_DIR1_PORT, PIN_DC_DIR1_PIN, 1, 0, 0, 0);
-    hal_gpio_config(PIN_DC_DIR2_PORT, PIN_DC_DIR2_PIN, 1, 0, 0, 0);
-    hal_gpio_config(PIN_DC_EN_PORT, PIN_DC_EN_PIN, 1, 0, 0, 0);
+    hal_gpio_config(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, GPIO_MODE_OUT, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
+    hal_gpio_config(PIN_DC_DIR1_PORT, PIN_DC_DIR1_PIN, GPIO_MODE_OUT, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
+    hal_gpio_config(PIN_DC_DIR2_PORT, PIN_DC_DIR2_PIN, GPIO_MODE_OUT, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
+    hal_gpio_config(PIN_DC_EN_PORT, PIN_DC_EN_PIN, GPIO_MODE_OUT, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
     all_undriven();
 }
 
@@ -68,8 +67,12 @@ void out_deadman_tick(uint32_t now_ms) {
 }
 
 /* ---- ADC sampling */
+static const br_config *g_cfg;
+static br_sampler smp;
+static volatile uint32_t target_compare, win_request;
 static volatile uint32_t acc_n_on, acc_sum_bus, acc_sum_cur, acc_n_off, acc_sum_emf, acc_faults, adc_dead;
-static volatile uint32_t period_count, sampling;
+static volatile uint32_t acc_win_done, acc_win_sum1, acc_win_sum2;
+static uint32_t win_first_sum;
 
 static void adc_set_sample_time(uint32_t ch, uint32_t code) {
     if (ch < 10u) ADC_SMPR2 = (ADC_SMPR2 & ~(7u << (3u * ch))) | (code << (3u * ch));
@@ -80,7 +83,7 @@ static void adc_set_sample_time(uint32_t ch, uint32_t code) {
 static int adc_convert(uint32_t ch, uint32_t *v) {
     ADC_SQR3 = ch;
     ADC_SR = 0;
-    ADC_CR2 = CR2_ADON | CR2_SWSTART;
+    ADC_CR2 = ADC_CR2_ADON | ADC_CR2_SWSTART;
     for (uint32_t n = DC_ADC_SPIN; n; n--) {
         if (ADC_SR & ADC_SR_EOC) {
             *v = ADC_DR & 0xFFFu;
@@ -90,19 +93,31 @@ static int adc_convert(uint32_t ch, uint32_t *v) {
     return -1;
 }
 
+static int adc_sum(uint32_t ch, uint32_t n, uint32_t *sum) {
+    uint32_t acc = 0, v;
+    for (uint32_t k = 0; k < n; k++) {
+        if (adc_convert(ch, &v) != 0) return -1;
+        acc += v;
+    }
+    *sum = acc;
+    return 0;
+}
+
 static void adc_failed(void) {
     acc_faults++;
     adc_dead = 1;
-    TIM_DIER(T) &= ~(SR_UIF | SR_CC1IF);   /* stop sampling for good: the bridge sees no samples and trips (power sensor) */
+    TIM_DIER(T) &= ~(TIM_DIER_UIE | TIM_DIER_CCIE(1));   /* stop sampling for good: the bridge sees no samples and trips (power sensor) */
 }
 
 void PIN_DC_ISR(void) {
     const uint32_t sr = TIM_SR(T);
-    if (sr & SR_UIF) {
-        TIM_SR(T) = ~SR_UIF;
-        if (++period_count >= DC_ADC_EVERY_N_PERIODS) {
-            period_count = 0;
-            sampling = 1;
+    if (sr & TIM_SR_UIF) {
+        TIM_SR(T) = ~TIM_SR_UIF;
+        int started = 0;
+        const br_plan p = br_sampler_event(&smp, g_cfg, win_request != 0, &started);
+        if (started) win_request = 0;
+        CCR = p.output_off ? 0u : target_compare;
+        if (p.sample_on) {
             uint32_t cur, bus;
             if (adc_convert(PIN_ADC_CUR_CH, &cur) != 0 || adc_convert(PIN_ADC_BUS_CH, &bus) != 0) {
                 adc_failed();
@@ -111,14 +126,25 @@ void PIN_DC_ISR(void) {
             acc_sum_cur += cur;
             acc_sum_bus += bus;
             acc_n_on++;
-        } else {
-            sampling = 0;
+        }
+        if (p.sample_win) {
+            uint32_t sum;
+            if (adc_sum(PIN_ADC_EMF_CH, DC_WIN_AVG, &sum) != 0) {
+                adc_failed();
+                return;
+            }
+            if (p.sample_win == 1) {
+                win_first_sum = sum;
+            } else {
+                acc_win_sum1 = win_first_sum;
+                acc_win_sum2 = sum;
+                acc_win_done = 1;
+            }
         }
     }
-    if (sr & SR_CC1IF) {
-        TIM_SR(T) = ~SR_CC1IF;
-        if (sampling) {
-            sampling = 0;
+    if (sr & TIM_SR_CCIF(1)) {
+        TIM_SR(T) = ~TIM_SR_CCIF(1);
+        if (br_sampler_cc1(&smp)) {
             uint32_t emf;
             if (adc_convert(PIN_ADC_EMF_CH, &emf) != 0) {
                 adc_failed();
@@ -130,22 +156,25 @@ void PIN_DC_ISR(void) {
     }
 }
 
-void dc_init(uint32_t period_ticks) {
+void dc_init(const br_config *cfg) {
+    const uint32_t period_ticks = br_pwm_period_ticks(cfg);
+    g_cfg = cfg;
+    br_sampler_init(&smp);
     /* ADC: analog pins, clock, sample times, one conversion per start */
-    hal_gpio_config(PIN_ADC_BUS_PORT, PIN_ADC_BUS_PIN, 3, 0, 0, 0);
-    hal_gpio_config(PIN_ADC_CUR_PORT, PIN_ADC_CUR_PIN, 3, 0, 0, 0);
-    hal_gpio_config(PIN_ADC_EMF_PORT, PIN_ADC_EMF_PIN, 3, 0, 0, 0);
+    hal_gpio_config(PIN_ADC_BUS_PORT, PIN_ADC_BUS_PIN, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
+    hal_gpio_config(PIN_ADC_CUR_PORT, PIN_ADC_CUR_PIN, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
+    hal_gpio_config(PIN_ADC_EMF_PORT, PIN_ADC_EMF_PIN, GPIO_MODE_ANALOG, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
     RCC_APB2ENR |= APB2EN_ADC1;
     (void)RCC_APB2ENR;
-    ADC_CCR &= ~(3u << 16);                          /* ADCPRE = 00: ADC clock = PCLK2 / 2 = 8 MHz */
+    ADC_CCR &= ~ADC_CCR_ADCPRE_MASK;                 /* ADCPRE = 00: ADC clock = PCLK2 / 2 = 8 MHz */
     adc_set_sample_time(PIN_ADC_CUR_CH, DC_ADC_SMP_ON);
     adc_set_sample_time(PIN_ADC_BUS_CH, DC_ADC_SMP_ON);
     adc_set_sample_time(PIN_ADC_EMF_CH, DC_ADC_SMP_EMF);
     ADC_SQR1 = 0;                                    /* one conversion */
-    ADC_CR2 = CR2_ADON;
-    hal_delay_us(20);                                /* ADC power-up time */
+    ADC_CR2 = ADC_CR2_ADON;
+    hal_delay_us(20);                                /* ADC power-up time: 3 us in the data sheet (tSTAB) */
 
-    /* PWM timer: PWM mode 1 with preload on the PWM channel, channel 1 is the off-time sample point (no output) */
+    /* PWM timer: PWM mode 1 with preload on the PWM channel. Channel 1 (no output) is the off-time sample point of BR_EMF_IN_PWM. */
     RCC_APB1ENR |= PIN_DC_PWM_TIM_EN;
     (void)RCC_APB1ENR;
     TIM_PSC(T) = 0;
@@ -155,29 +184,32 @@ void dc_init(uint32_t period_ticks) {
     {
         const uint32_t shift = ((CH - 1u) & 1u) * 8u;
         volatile uint32_t *ccmr = (CH <= 2u) ? &TIM_CCMR1(T) : &TIM_CCMR2(T);
-        *ccmr = (*ccmr & ~(0xFFu << shift)) | ((6u << 4 | 1u << 3) << shift);   /* OCxM = 110 PWM 1, OCxPE preload */
+        *ccmr = (*ccmr & ~(0xFFu << shift)) | ((TIM_CCMR_OCM_PWM1 | TIM_CCMR_OCPE) << shift);   /* OCxM = 110 PWM 1, OCxPE preload */
     }
-    TIM_CCER(T) |= 1u << (4u * (CH - 1u));
-    TIM_EGR(T) = 1u;                                 /* UG: load the preloaded registers */
+    TIM_CCER(T) |= TIM_CCER_CCE(CH);
+    TIM_EGR(T) = TIM_EGR_UG;                         /* load the preloaded registers */
     TIM_SR(T) = 0;
-    TIM_DIER(T) = SR_UIF | SR_CC1IF;
-    TIM_CR1(T) = (1u << 7) | 1u;                     /* ARPE, CEN */
+    TIM_DIER(T) = TIM_DIER_UIE | (cfg->emf_method == BR_EMF_IN_PWM ? TIM_DIER_CCIE(1) : 0u);
+    TIM_CR1(T) = TIM_CR1_ARPE | TIM_CR1_CEN;
     NVIC_ISER(PIN_DC_IRQN) = 1u << (PIN_DC_IRQN % 32u);
 }
 
-void dc_set(int pwm_active, uint32_t compare, int dir1, int dir2, int en) {
+void dc_set(int pwm_active, uint32_t compare, int dir1, int dir2, int en, int window) {
     if (fired) return;
     if (pwm_active) {
         /* direction and enable first, then the PWM pin, so the driver never sees a PWM with the wrong direction */
         pin_level(PIN_DC_DIR1_PORT, PIN_DC_DIR1_PIN, dir1);
         pin_level(PIN_DC_DIR2_PORT, PIN_DC_DIR2_PIN, dir2);
         pin_level(PIN_DC_EN_PORT, PIN_DC_EN_PIN, en);
-        CCR = compare;
-        hal_gpio_config(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, 2, 0, 0, PIN_DC_PWM_AF);
+        target_compare = compare;
+        if (window) win_request = 1;
+        hal_gpio_config(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, GPIO_MODE_AF, GPIO_PULL_NONE, GPIO_OTYPE_PP, PIN_DC_PWM_AF);
     } else {
-        /* the PWM pin first (low, plain output), then the rest levels */
+        /* the PWM pin first (low, plain output), then the rest levels. No window while undriven. */
+        win_request = 0;
+        target_compare = 0;
         pin_level(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, 0);
-        pin_mode(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, 1);
+        pin_mode(PIN_DC_PWM_PORT, PIN_DC_PWM_PIN, GPIO_MODE_OUT);
         CCR = 0;
         pin_level(PIN_DC_DIR1_PORT, PIN_DC_DIR1_PIN, dir1);
         pin_level(PIN_DC_DIR2_PORT, PIN_DC_DIR2_PIN, dir2);
@@ -193,7 +225,12 @@ void dc_collect(hal_adc_acc *out) {
     out->n_off = acc_n_off;
     out->sum_emf = acc_sum_emf;
     out->faults = acc_faults + (adc_dead ? 1u : 0u);
+    out->win_done = acc_win_done;
+    out->win_n = DC_WIN_AVG;
+    out->win_sum1 = acc_win_sum1;
+    out->win_sum2 = acc_win_sum2;
     acc_n_on = acc_sum_bus = acc_sum_cur = acc_n_off = acc_sum_emf = acc_faults = 0;
+    acc_win_done = acc_win_sum1 = acc_win_sum2 = 0;
     hal_irq_restore(irq);
 }
 

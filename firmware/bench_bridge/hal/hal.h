@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "regs.h"
+#include "../core/bridge_core.h"
 
 #define HAL_CPU_HZ        16000000u   /* HSI, and AHB = APB1 = APB2 = SYSCLK (no prescalers) */
 #define ESC_TICKS_PER_US  16u         /* ESC timer counts at the 16 MHz timer clock: 1/16 us per tick */
@@ -28,7 +29,7 @@ static inline void hal_gpio_clock(uint32_t port) { RCC_AHB1ENR |= 1u << port; (v
 static inline void hal_gpio_config(uint32_t port, uint32_t pin, uint32_t mode, uint32_t pull, uint32_t od, uint32_t af) {
     hal_gpio_clock(port);
     GPIO_OTYPER(port) = (GPIO_OTYPER(port) & ~(1u << pin)) | (od << pin);
-    GPIO_OSPEEDR(port) = (GPIO_OSPEEDR(port) & ~(3u << (2u * pin))) | (2u << (2u * pin));   /* 2 = fast */
+    GPIO_OSPEEDR(port) = (GPIO_OSPEEDR(port) & ~(3u << (2u * pin))) | (GPIO_SPEED_FAST << (2u * pin));   /* 2 = fast */
     GPIO_PUPDR(port) = (GPIO_PUPDR(port) & ~(3u << (2u * pin))) | (pull << (2u * pin));
     if (pin < 8u) GPIO_AFRL(port) = (GPIO_AFRL(port) & ~(15u << (4u * pin))) | (af << (4u * pin));
     else GPIO_AFRH(port) = (GPIO_AFRH(port) & ~(15u << (4u * (pin - 8u)))) | (af << (4u * (pin - 8u)));
@@ -55,12 +56,16 @@ int out_deadman_fired(void);
 /* DC motor profile (hal_dcmotor.c). One PWM period is period_ticks of the 16 MHz timer. */
 typedef struct {
     uint32_t n_on, sum_bus, sum_cur;      /* ADC samples taken in the on-time (current, then bus voltage) */
-    uint32_t n_off, sum_emf;              /* ADC samples taken near the end of the off-time (motor terminal) */
+    uint32_t n_off, sum_emf;              /* BR_EMF_IN_PWM: samples of the motor terminal near the end of a PWM off-time */
     uint32_t faults;                      /* ADC time outs; stays 1 for good once the ADC has failed */
+    uint32_t win_done, win_n, win_sum1, win_sum2;   /* BR_EMF_WINDOW: the result of a window that ended */
 } hal_adc_acc;
-void dc_init(uint32_t period_ticks);      /* PWM timer, ADC and the sampling interrupt. Outputs stay undriven */
-/* pwm_active 1: the PWM pin carries the PWM with compare value `compare`; 0: it is a plain output held low. dir1, dir2, en: levels. */
-void dc_set(int pwm_active, uint32_t compare, int dir1, int dir2, int en);
+/* PWM timer, ADC and the sampling interrupt. The interrupt follows the plan of br_sampler_event with the configuration *cfg (which must stay
+ * valid). Outputs stay undriven. */
+void dc_init(const br_config *cfg);
+/* pwm_active 1: the PWM pin carries the PWM with compare value `compare`; 0: it is a plain output held low. dir1, dir2, en: levels.
+ * window 1: start a back-EMF window (the interrupt writes compare 0 for its length, whatever `compare` says). pwm_active 0 cancels a pending window. */
+void dc_set(int pwm_active, uint32_t compare, int dir1, int dir2, int en, int window);
 void dc_collect(hal_adc_acc *out);        /* the sums of the last tick, cleared by the call */
 
 /* ---- hal_capture.c: speed edges (both profiles) */

@@ -21,19 +21,19 @@ void hal_delay_us(uint32_t us) {
 
 void hal_init(void) {
     /* The reset state already is HSI 16 MHz with no prescalers. Make sure, in case a debugger left something on. */
-    RCC_CR |= 1u;                                   /* HSION */
-    for (uint32_t n = 100000; n && !(RCC_CR & 2u); n--) {
+    RCC_CR |= RCC_CR_HSION;
+    for (uint32_t n = 100000; n && !(RCC_CR & RCC_CR_HSIRDY); n--) {
     }
     RCC_CFGR = 0;                                   /* SW = HSI, all prescalers 1 */
-    for (uint32_t n = 100000; n && (RCC_CFGR & 0xCu); n--) {
+    for (uint32_t n = 100000; n && (RCC_CFGR & RCC_CFGR_SWS_MASK); n--) {
     }
-    DEMCR |= 1u << 24;                              /* TRCENA */
+    DEMCR |= CORE_DEMCR_TRCENA;
     DWT_CYCCNT = 0;
-    DWT_CTRL |= 1u;                                 /* CYCCNTENA */
+    DWT_CTRL |= CORE_DWT_CYCCNTENA;
     SYST_RVR = HAL_CPU_HZ / 1000u - 1u;
     SYST_CVR = 0;
-    SYST_CSR = 7;                                   /* processor clock, interrupt, enable */
-    hal_gpio_config(PIN_LED_PORT, PIN_LED_PIN, 1, 0, 0, 0);
+    SYST_CSR = CORE_SYST_CLKSOURCE | CORE_SYST_TICKINT | CORE_SYST_ENABLE;
+    hal_gpio_config(PIN_LED_PORT, PIN_LED_PIN, GPIO_MODE_OUT, GPIO_PULL_NONE, GPIO_OTYPE_PP, 0);
     hal_led(0);
 }
 
@@ -49,16 +49,16 @@ int hal_reset_was_watchdog(void) {
 }
 
 void hal_wdg_start(void) {
-    DBGMCU_APB1_FZ |= 1u << 12;       /* verify against RM0090: freeze the watchdog while the debugger halts the core */
-    IWDG_KR = 0xCCCC;                 /* start (the LSI oscillator starts with it) */
-    IWDG_KR = 0x5555;                 /* unlock PR and RLR */
-    IWDG_PR = 3;                      /* divide by 32: 1 kHz from a 32 kHz LSI */
+    DBGMCU_APB1_FZ |= DBGMCU_APB1_FZ_IWDG_STOP;   /* freeze the watchdog while the debugger halts the core (RM0090 38.16.4: reset by POR only) */
+    IWDG_KR = IWDG_KEY_START;          /* start (the LSI oscillator starts with it) */
+    IWDG_KR = IWDG_KEY_ACCESS;         /* unlock PR and RLR */
+    IWDG_PR = IWDG_PR_DIV32;           /* divide by 32: 1 kHz from a 32 kHz LSI */
     IWDG_RLR = 200;                   /* 200 counts: about 200 ms */
-    for (uint32_t n = 100000; n && (IWDG_SR & 3u); n--) {
+    for (uint32_t n = 100000; n && (IWDG_SR & (IWDG_SR_PVU | IWDG_SR_RVU)); n--) {
     }
-    IWDG_KR = 0xAAAA;
+    IWDG_KR = IWDG_KEY_RELOAD;
 }
 
 void hal_wdg_kick(void) {
-    if (!out_deadman_fired()) IWDG_KR = 0xAAAA;
+    if (!out_deadman_fired()) IWDG_KR = IWDG_KEY_RELOAD;
 }

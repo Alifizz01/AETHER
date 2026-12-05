@@ -1,7 +1,7 @@
 /* DS18B20 on a bit banged 1-Wire bus. One device only (ROM skipped). The conversion is a state machine
  * advanced by ow_service(), one short step per call, so the control loop never waits for the sensor:
  *   reset, skip ROM + convert T, (wait 800 ms with no bus traffic), reset, skip ROM + read scratchpad
- *   in three chunks. Slot timing is the standard speed table of the DS18B20 data sheet (verify with the analyzer).
+ *   in three chunks. Slot timing is the standard speed table of the DS18B20 data sheet (checked against the DS18B20 data sheet, the real edges are not measured).
  * simplification: interrupts are masked for single bit slots (under 75 us), which delays the UART interrupt a little. */
 #include "../pins.h"
 #include "hal.h"
@@ -15,7 +15,7 @@ static void release(void) { GPIO_BSRR(PIN_OW_PORT) = 1u << PIN_OW_PIN; }
 static int level(void) { return (GPIO_IDR(PIN_OW_PORT) >> PIN_OW_PIN) & 1u; }
 
 void ow_init(void) {
-    hal_gpio_config(PIN_OW_PORT, PIN_OW_PIN, 1, 1, 1, 0);   /* output, pull-up, open drain: high = released */
+    hal_gpio_config(PIN_OW_PORT, PIN_OW_PIN, GPIO_MODE_OUT, GPIO_PULL_UP, GPIO_OTYPE_OD, 0);   /* output, pull-up, open drain: high = released */
     release();
 }
 

@@ -16,8 +16,8 @@
 #define CONTROL_PERIOD_MS 10u
 #define INA226_REG_SHUNT  0x01u
 #define INA226_REG_BUS    0x02u
-#define INA226_REG_MANUF  0xFEu    /* verify against the INA226 data sheet */
-#define INA226_MANUF_ID   0x5449u  /* "TI", verify against the INA226 data sheet */
+#define INA226_REG_MANUF  0xFEu    /* INA226 data sheet: Manufacturer ID register */
+#define INA226_MANUF_ID   0x5449u  /* "TI", INA226 data sheet. The Die ID register (FFh) reads 0x2260 or 0x2261 and is not used */
 
 /* Counters for the debugger (read them with a memory window, nothing prints them). */
 volatile uint32_t dbg_ticks, dbg_late_ticks, dbg_max_tick_us, dbg_ina_errors, dbg_bad_crc;
@@ -37,8 +37,8 @@ int main(void) {
     br_bridge_init_profile(&bridge, boot_bits, (double)ESC_TICKS_PER_US, BR_PROFILE_DCMOTOR);
     br_dc_driver_preset(&bridge.cfg, BR_FW_DC_DRIVER);
     br_dc_outputs(&bridge.cfg, 0, &bridge.dc);
-    dc_init(br_pwm_period_ticks(&bridge.cfg));
-    dc_set(0, 0, bridge.dc.dir1, bridge.dc.dir2, bridge.dc.en);
+    dc_init(&bridge.cfg);
+    dc_set(0, 0, bridge.dc.dir1, bridge.dc.dir2, bridge.dc.en, 0);
 #endif
     uart_init();
     speed_capture_init();
@@ -106,10 +106,11 @@ int main(void) {
         /* 2. the ADC sums of the last 10 ms (taken in the PWM interrupt), the bridge tick, then the pins: the only path to the driver */
         hal_adc_acc acc;
         dc_collect(&acc);
-        const br_adc_raw raw = {acc.n_on, acc.sum_bus, acc.sum_cur, acc.n_off, acc.sum_emf, acc.faults};
+        const br_adc_raw raw = {acc.n_on, acc.sum_bus, acc.sum_cur, acc.n_off, acc.sum_emf, acc.faults,
+                                acc.win_done, acc.win_n, acc.win_sum1, acc.win_sum2};
         if (acc.faults) dbg_ina_errors++;
         br_bridge_tick_dc(&bridge, now, &raw, edge_rpm);
-        dc_set(bridge.dc.pwm_active, bridge.pwm_compare, bridge.dc.dir1, bridge.dc.dir2, bridge.dc.en);
+        dc_set(bridge.dc.pwm_active, bridge.pwm_compare, bridge.dc.dir1, bridge.dc.dir2, bridge.dc.en, bridge.win_request);
 #endif
 
         /* 5. one telemetry line per valid command */

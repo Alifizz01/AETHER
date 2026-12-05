@@ -78,8 +78,19 @@ typedef struct {
     double   i_offset_v;           /* V at the ADC pin that reads as 0 A (the shunt drop at zero current) */
     double   emf_divider;          /* ratio U_motor / U_adc of the motor terminal divider */
     double   emf_offset_v;         /* V added to the motor terminal voltage. With both driver outputs high-Z the other terminal sits one diode drop below ground: add that drop here after calibrating */
-    double   emf_duty_max;         /* duty above which the off-time is too short to sample the back-EMF: it then keeps its last value, flagged invalid */
+    double   emf_duty_max;         /* highest applied duty at which the speed estimate is taken: BR_EMF_WINDOW runs no window above it, BR_EMF_IN_PWM has no off-time above it. Above it the estimate is invalid and RPM is 0 */
     double   on_duty_min;          /* duty (above 0) below which the on-time is too short to sample the current: the last values are held */
+    /* back-EMF measurement (DC motor profile). The inductance of the motor keeps the current flowing through the bridge diodes for L * I / (U_supply + E)
+     * after the drive is switched off, and while it flows the terminal sits at a diode drop from a rail, not at the back-EMF. The default method therefore
+     * leaves the output off (coast) for a whole window and checks that the terminal has settled. */
+    int      emf_method;           /* BR_EMF_WINDOW (default) or BR_EMF_IN_PWM (a sample in every PWM off-time: only for a motor whose current has certainly decayed, no check possible) */
+    uint32_t emf_window_period_ms; /* ms between two windows (taken at the 10 ms tick, so a multiple of 10 ms in effect) */
+    uint32_t emf_window_ms;        /* ms of one window: the output is off for this long. It costs emf_window_ms / emf_window_period_ms of the mean duty (2 % at 2 / 100) */
+    double   emf_window_tol_v;     /* V, the two samples of a window (at half and at the end) must agree within this, else the estimate is invalid */
+    uint32_t emf_hold_ms;          /* ms, how long a valid estimate is held after its window; after that it is invalid and RPM is 0 */
+    double   emf_zero_counts;      /* ADC counts at or below which the terminal counts as clamped at the diode (no information): the voltage is then 0 */
+    uint32_t on_sample_div;        /* one PWM period in this many is sampled in the on-time (current and bus voltage) */
+    int      driver_coasts;        /* 1: the driver leaves its outputs high impedance when the PWM pin is low (see the driver table). 0 (L9110): it brakes, no back-EMF measurement is possible, RPM is 0 */
     double   pwm_hz;               /* Hz, PWM frequency of the DC motor output */
     int      i_report_scaled;      /* 0: I_DC of the telemetry is the motor current in the on-time. 1: duty times that, the DC bus average the PC model predicts */
     uint32_t dir1_rest, dir1_run;  /* level (0 or 1) of the first direction output when undriven / while RUNNING */
@@ -92,6 +103,8 @@ typedef struct {
 #define BR_SPEED_NONE       0
 #define BR_SPEED_EDGES      1
 #define BR_SPEED_BACKEMF    2
+#define BR_EMF_WINDOW       0
+#define BR_EMF_IN_PWM       1
 
 /* The value written as TEMP_C when the bench has no temperature sensor. The PC decoder accepts it (it takes
  * any number made of digits, dot and minus) and it is below absolute zero, so it can never be a reading.
@@ -287,6 +300,10 @@ typedef struct {
     double    i_report;            /* A, the current of the telemetry line */
     uint32_t  pwm_compare;         /* DC profile: compare value of the PWM (duty * period ticks) */
     br_dc_levels dc;               /* DC profile: levels of the output pins after every tick */
+    int       win_request;         /* DC profile, BR_EMF_WINDOW: 1 for one tick when the hardware should start a measurement window (only while RUNNING) */
+    int       win_expected;        /* a window was requested and its result has not arrived */
+    uint32_t  win_last_ms;         /* time of the last request */
+    uint32_t  emf_good_ms;         /* time of the last valid window result */
 } br_bridge;
 
 /* Output at duty 0 (pulse_ticks is the throttle 0 pulse), state DISARMED. ESC profile. */
@@ -305,9 +322,34 @@ typedef struct {
     uint32_t n_off;                /* periods sampled near the end of the off-time (motor terminal voltage) */
     uint32_t sum_emf;
     uint32_t faults;               /* ADC time outs since the last tick; any fault, or no sample at all, is a power sensor failure */
+    /* BR_EMF_WINDOW: the result of a window that ended since the last tick */
+    uint32_t win_done;             /* 1 when a window ended */
+    uint32_t win_n;                /* conversions summed in each of the two sums */
+    uint32_t win_sum1, win_sum2;   /* terminal counts summed at half and at the end of the window */
 } br_adc_raw;
+/* The sampling plan of the DC profile, one call per PWM period (the update event of the PWM timer). The interrupt of the hardware calls it and does what
+ * the plan says; the PC tests call the same code against a simulated motor. */
+typedef struct {
+    uint32_t active;               /* a window is running */
+    uint32_t ev;                   /* events since the window started */
+    uint32_t win_total;            /* events of the window */
+    uint32_t div;                  /* decimation counter of the on-time samples */
+    uint32_t off_armed;            /* BR_EMF_IN_PWM: a terminal sample is due at the next compare-1 event */
+} br_sampler;
+typedef struct {
+    uint8_t output_off;            /* 1: write compare 0 (undriven, coast) for the next period, 0: the commanded compare */
+    uint8_t sample_on;             /* 1: sample current then bus voltage now (the PWM pin has just gone high) */
+    uint8_t sample_win;            /* 1: first terminal sample of a window, 2: second one and the window ends; 0: none */
+} br_plan;
+void br_sampler_init(br_sampler *s);
+/* request: the core asked for a window (b.win_request). *started is set to 1 when this call starts it (the hardware clears the request then). */
+br_plan br_sampler_event(br_sampler *s, const br_config *c, int request, int *started);
+/* BR_EMF_IN_PWM: 1 when the terminal should be sampled now (the compare-1 event near the end of the off-time of a sampled period). */
+int br_sampler_cc1(br_sampler *s);
+
 /* DC profile tick: converts the ADC sums with the knobs of b.cfg, applies the validity rules (on-time too short, off-time too short),
- * takes the speed from the back-EMF, the edges (edge_rpm) or none according to b.cfg.speed_source, then runs br_bridge_tick. */
+ * takes the speed from the back-EMF (a valid window result, else exactly 0), the edges (edge_rpm) or none according to b.cfg.speed_source,
+ * runs br_bridge_tick and sets b.win_request for the next window. */
 void br_bridge_tick_dc(br_bridge *b, uint32_t now_ms, const br_adc_raw *raw, double edge_rpm);
 
 /* The next queued answer as a telemetry line (values of the last tick, no negative U_BUS or RPM, no nan).

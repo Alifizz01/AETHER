@@ -11,8 +11,8 @@
 static void pwm_channel_enable(uint32_t base, uint32_t ch) {
     const uint32_t shift = ((ch - 1u) & 1u) * 8u;
     volatile uint32_t *ccmr = (ch <= 2u) ? &TIM_CCMR1(base) : &TIM_CCMR2(base);
-    *ccmr = (*ccmr & ~(0xFFu << shift)) | ((6u << 4 | 1u << 3) << shift);   /* OCxM = 110 PWM 1, OCxPE preload */
-    TIM_CCER(base) |= 1u << (4u * (ch - 1u));
+    *ccmr = (*ccmr & ~(0xFFu << shift)) | ((TIM_CCMR_OCM_PWM1 | TIM_CCMR_OCPE) << shift);   /* OCxM = 110 PWM 1, OCxPE preload */
+    TIM_CCER(base) |= TIM_CCER_CCE(ch);
 }
 
 void out_safe_start(void) {
@@ -23,9 +23,9 @@ void out_safe_start(void) {
     TIM_ARR(PIN_ESC_TIM) = ESC_PERIOD_US * ESC_TICKS_PER_US - 1u;
     ESC_CCR = ESC_SAFE_PULSE_US * ESC_TICKS_PER_US;
     pwm_channel_enable(PIN_ESC_TIM, PIN_ESC_CH);
-    TIM_EGR(PIN_ESC_TIM) = 1u;                 /* UG: load the preloaded registers */
-    TIM_CR1(PIN_ESC_TIM) = (1u << 7) | 1u;     /* ARPE, CEN */
-    hal_gpio_config(PIN_ESC_PORT, PIN_ESC_PIN, 2, 0, 0, PIN_ESC_AF);
+    TIM_EGR(PIN_ESC_TIM) = TIM_EGR_UG;          /* load the preloaded registers */
+    TIM_CR1(PIN_ESC_TIM) = TIM_CR1_ARPE | TIM_CR1_CEN;
+    hal_gpio_config(PIN_ESC_PORT, PIN_ESC_PIN, GPIO_MODE_AF, GPIO_PULL_NONE, GPIO_OTYPE_PP, PIN_ESC_AF);
 }
 
 /* ---- dead man switch: SysTick forces the safe pulse when the main loop stopped reporting */
@@ -42,7 +42,7 @@ void out_deadman_tick(uint32_t now_ms) {
     if (hb_on && !fired && (uint32_t)(now_ms - hb_ms) > OUT_DEADMAN_MS) {
         fired = 1;
         ESC_CCR = ESC_SAFE_PULSE_US * ESC_TICKS_PER_US;
-        TIM_EGR(PIN_ESC_TIM) = 1u;             /* take it over at once, not at the next period: also restarts the period */
+        TIM_EGR(PIN_ESC_TIM) = TIM_EGR_UG;      /* take it over at once, not at the next period: also restarts the period */
     }
 }
 

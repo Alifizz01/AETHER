@@ -63,6 +63,7 @@ void br_bridge_tick(br_bridge *b, uint32_t now_ms, const br_inputs *in) {
 void br_bridge_tick_dc(br_bridge *b, uint32_t now_ms, const br_adc_raw *raw, double edge_rpm) {
     const br_config *c = &b->cfg;
     const double duty = b->sup.out;      /* the duty that was applied during the tick that just ended */
+    const int was_running = b->sup.state == BR_RUNNING;
     br_inputs in;
     memset(&in, 0, sizeof in);
     /* no sample at all (timer or ADC not running) is as bad as a time out */
@@ -75,12 +76,44 @@ void br_bridge_tick_dc(br_bridge *b, uint32_t now_ms, const br_adc_raw *raw, dou
         in.u_bus_v = br_dc_bus_v((double)raw->sum_bus / (double)raw->n_on, c);
         in.i_dc_a = br_dc_current_a((double)raw->sum_cur / (double)raw->n_on, c);
     }
-    /* back-EMF: only with a usable off-time and at least one sample, else the last value stays and is flagged */
-    b->emf_valid = raw->faults == 0 && raw->n_off > 0 && duty <= c->emf_duty_max;
-    if (b->emf_valid) b->emf_v = br_dc_motor_v((double)raw->sum_emf / (double)raw->n_off, c);
-    if (c->speed_source == BR_SPEED_BACKEMF) in.rpm = br_emf_to_rpm(b->emf_v, c->ke_v_s_per_rad);
+    /* back-EMF. An estimate is valid only when it was measured with the driver coasting, in this firmware's own window (or, for
+     * BR_EMF_IN_PWM, in a PWM off-time), and only for a limited time; while it is not valid the speed is exactly 0. */
+    if (c->emf_method == BR_EMF_IN_PWM) {
+        b->emf_valid = c->driver_coasts && raw->faults == 0 && raw->n_off > 0 && duty <= c->emf_duty_max;
+        if (b->emf_valid) b->emf_v = br_dc_motor_v((double)raw->sum_emf / (double)raw->n_off, c);
+    } else {
+        if (raw->win_done) {
+            int ok = was_running && b->win_expected && c->driver_coasts && raw->faults == 0 && raw->win_n > 0;
+            if (ok) {
+                const double v1 = br_dc_motor_v((double)raw->win_sum1 / (double)raw->win_n, c);
+                const double v2 = br_dc_motor_v((double)raw->win_sum2 / (double)raw->win_n, c);
+                const double d = v1 > v2 ? v1 - v2 : v2 - v1;
+                /* a clamped terminal reads 0: no information. Two samples that disagree: the current had not decayed yet */
+                ok = v1 > 0.0 && v2 > 0.0 && d <= c->emf_window_tol_v;
+                if (ok) {
+                    b->emf_v = 0.5 * (v1 + v2);
+                    b->emf_good_ms = now_ms;
+                }
+            }
+            b->emf_valid = ok;
+            b->win_expected = 0;
+        } else if (b->emf_valid && (uint32_t)(now_ms - b->emf_good_ms) > c->emf_hold_ms) {
+            b->emf_valid = 0;
+        }
+        if (!was_running) b->emf_valid = 0;
+    }
+    if (c->speed_source == BR_SPEED_BACKEMF) in.rpm = b->emf_valid ? br_emf_to_rpm(b->emf_v, c->ke_v_s_per_rad) : 0.0;
     else if (c->speed_source == BR_SPEED_EDGES) in.rpm = edge_rpm;
     br_bridge_tick(b, now_ms, &in);
+
+    /* the next window: only while RUNNING, at a duty that leaves room for it, when a speed is wanted from it, every emf_window_period_ms */
+    b->win_request = 0;
+    if (c->emf_method == BR_EMF_WINDOW && c->speed_source == BR_SPEED_BACKEMF && c->driver_coasts && c->ke_v_s_per_rad > 0.0 &&
+        b->sup.state == BR_RUNNING && b->sup.out <= c->emf_duty_max && (uint32_t)(now_ms - b->win_last_ms) >= c->emf_window_period_ms) {
+        b->win_request = 1;
+        b->win_expected = 1;
+        b->win_last_ms = now_ms;
+    }
 }
 
 /* the protocol has no negative U_BUS or RPM, and the PC decoder rejects nan: such values print as 0 */

@@ -1,5 +1,6 @@
 /* The few STM32F407 register definitions the bridge needs, written by hand from RM0090 (no vendor
- * headers). None of this has run on the chip. Values marked "verify against RM0090" are from memory. */
+ * headers). Every address, offset and bit of this file is checked against ST's SVD, the CMSIS device header and the CubeMX database by
+ * verify/check_hw_facts.py (run it after any change). None of it has run on the chip. */
 #ifndef HAL_REGS_H
 #define HAL_REGS_H
 
@@ -15,7 +16,7 @@
 #define DEMCR     REG32(0xE000EDFCu)                          /* bit 24 TRCENA */
 #define DWT_CTRL  REG32(0xE0001000u)                          /* bit 0 CYCCNTENA */
 #define DWT_CYCCNT REG32(0xE0001004u)
-#define DBGMCU_APB1_FZ REG32(0xE0042008u)                     /* verify against RM0090: bit 12 DBG_IWDG_STOP */
+#define DBGMCU_APB1_FZ REG32(0xE0042008u)                     /* RM0090 38.16.4: reset by POR only, not by a system reset */
 
 /* ---- RCC */
 #define RCC_BASE   0x40023800u
@@ -24,7 +25,7 @@
 #define RCC_AHB1ENR REG32(RCC_BASE + 0x30u)                   /* bit n: GPIO port n (A = 0) */
 #define RCC_APB1ENR REG32(RCC_BASE + 0x40u)
 #define RCC_APB2ENR REG32(RCC_BASE + 0x44u)                   /* bit 8 ADC1EN */
-#define RCC_CSR    REG32(RCC_BASE + 0x74u)                    /* verify against RM0090: bit 29 IWDGRSTF, bit 24 RMVF */
+#define RCC_CSR    REG32(RCC_BASE + 0x74u)                    /* bit 29 IWDGRSTF (ST's SVD calls it WDGRSTF), bit 24 RMVF */
 #define RCC_CSR_IWDGRSTF (1u << 29)
 #define RCC_CSR_RMVF     (1u << 24)
 
@@ -104,7 +105,7 @@
 #define ADC_SQR1    REG32(ADC1_BASE + 0x2Cu)  /* bits 23:20 = number of conversions - 1 */
 #define ADC_SQR3    REG32(ADC1_BASE + 0x34u)  /* bits 4:0 = channel of the first conversion */
 #define ADC_DR      REG32(ADC1_BASE + 0x4Cu)  /* 12 bit result, right aligned */
-#define ADC_CCR     REG32(0x40012304u)        /* bits 17:16 ADCPRE: 00 = PCLK2 / 2 = 8 MHz ADC clock (verify against RM0090) */
+#define ADC_CCR     REG32(0x40012304u)        /* bits 17:16 ADCPRE: 00 = PCLK2 / 2 = 8 MHz ADC clock */
 #define APB2EN_ADC1 (1u << 8)
 
 /* ---- independent watchdog (RM0090 chapter 20) */
@@ -112,5 +113,85 @@
 #define IWDG_PR  REG32(IWDG_BASE + 0x04u)     /* 3 = divide by 32 */
 #define IWDG_RLR REG32(IWDG_BASE + 0x08u)
 #define IWDG_SR  REG32(IWDG_BASE + 0x0Cu)     /* bit 0 PVU, bit 1 RVU */
+
+/* ---- named bits and values. Every name below is checked against ST's own SVD file (and the CMSIS device header)
+ * by firmware/bench_bridge/verify/check_hw_facts.py: run it after any change in this file. */
+#define RCC_CR_HSION          (1u << 0)
+#define RCC_CR_HSIRDY         (1u << 1)
+#define RCC_CFGR_SWS_MASK     (3u << 2)                    /* SWS1:SWS0, 00 = HSI is the system clock */
+#define CORE_DEMCR_TRCENA     (1u << 24)
+#define CORE_DWT_CYCCNTENA    (1u << 0)
+#define CORE_SYST_ENABLE      (1u << 0)
+#define CORE_SYST_TICKINT     (1u << 1)
+#define CORE_SYST_CLKSOURCE   (1u << 2)                    /* 1 = processor clock */
+#define DBGMCU_APB1_FZ_IWDG_STOP (1u << 12)
+
+#define IWDG_KEY_START        0xCCCCu
+#define IWDG_KEY_ACCESS       0x5555u
+#define IWDG_KEY_RELOAD       0xAAAAu
+#define IWDG_PR_DIV32         3u                           /* PR = 011 */
+#define IWDG_SR_PVU           (1u << 0)
+#define IWDG_SR_RVU           (1u << 1)
+
+#define TIM_CR1_CEN           (1u << 0)
+#define TIM_CR1_ARPE          (1u << 7)
+#define TIM_DIER_UIE          (1u << 0)
+#define TIM_DIER_CCIE(n)      (1u << (n))                  /* CCnIE, n = 1..4 */
+#define TIM_SR_UIF            (1u << 0)
+#define TIM_SR_CCIF(n)        (1u << (n))                  /* CCnIF */
+#define TIM_SR_CCOF(n)        (1u << (8u + (n)))           /* CCnOF, over-capture */
+#define TIM_EGR_UG            (1u << 0)
+#define TIM_CCMR_OCM_PWM1     (6u << 4)                    /* OCnM = 110, first channel of the register (shifted by 8 for the second) */
+#define TIM_CCMR_OCPE         (1u << 3)
+#define TIM_CCMR_CCS_TI       (1u << 0)                    /* CCnS = 01: capture input on TIn */
+#define TIM_CCMR_ICF(f)       ((uint32_t)(f) << 4)         /* ICnF filter code */
+#define TIM_CCER_CCE(ch)      (1u << (4u * ((ch) - 1u)))   /* CCnE */
+#define TIM_CCER_FIELD(ch)    (0xFu << (4u * ((ch) - 1u)))  /* CCnE, CCnP, CCnNE, CCnNP of channel n */
+
+#define USART_SR_PE           (1u << 0)
+#define USART_SR_FE           (1u << 1)
+#define USART_SR_NF           (1u << 2)
+#define USART_SR_ORE          (1u << 3)
+#define USART_SR_RXNE         (1u << 5)
+#define USART_SR_TXE          (1u << 7)
+#define USART_CR1_RE          (1u << 2)
+#define USART_CR1_TE          (1u << 3)
+#define USART_CR1_RXNEIE      (1u << 5)
+#define USART_CR1_TXEIE       (1u << 7)
+#define USART_CR1_UE          (1u << 13)
+
+#define I2C_CR1_PE            (1u << 0)
+#define I2C_CR1_START         (1u << 8)
+#define I2C_CR1_STOP          (1u << 9)
+#define I2C_CR1_ACK           (1u << 10)
+#define I2C_CR1_POS           (1u << 11)
+#define I2C_CR1_SWRST         (1u << 15)
+#define I2C_SR1_SB            (1u << 0)
+#define I2C_SR1_ADDR          (1u << 1)
+#define I2C_SR1_BTF           (1u << 2)
+#define I2C_SR1_RXNE          (1u << 6)
+#define I2C_SR1_TXE           (1u << 7)
+#define I2C_SR1_BERR          (1u << 8)
+#define I2C_SR1_ARLO          (1u << 9)
+#define I2C_SR1_AF            (1u << 10)
+#define I2C_SR1_OVR           (1u << 11)
+#define I2C_SR1_TIMEOUT       (1u << 14)
+#define I2C_SR2_BUSY          (1u << 1)
+
+#define ADC_SR_EOC            (1u << 1)
+#define ADC_CR2_ADON          (1u << 0)
+#define ADC_CR2_SWSTART       (1u << 30)
+#define ADC_CCR_ADCPRE_MASK   (3u << 16)                   /* ADCPRE = 00: ADC clock is PCLK2 / 2 */
+
+/* GPIO configuration values (MODER, PUPDR, OTYPER, OSPEEDR of RM0090 chapter 8) */
+#define GPIO_MODE_IN          0u
+#define GPIO_MODE_OUT         1u
+#define GPIO_MODE_AF          2u
+#define GPIO_MODE_ANALOG      3u
+#define GPIO_PULL_NONE        0u
+#define GPIO_PULL_UP          1u
+#define GPIO_OTYPE_PP         0u
+#define GPIO_OTYPE_OD         1u
+#define GPIO_SPEED_FAST       2u                           /* OSPEEDR = 10 */
 
 #endif

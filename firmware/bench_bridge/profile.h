@@ -26,10 +26,10 @@
 #endif
 
 /* DC motor profile: sampling of the ADC, tied to the PWM (counts of the 16 MHz timer, see docs/bench/BRIDGE.md) */
-#define DC_ADC_EVERY_N_PERIODS 4u   /* sample one PWM period in N: 4 gives 50 samples per 10 ms tick at 20 kHz and keeps the CPU load low */
-#define DC_ADC_SMP_ON          1u   /* sample time code of the current and bus channels: 1 = 15 ADC clock cycles (verify against RM0090) */
-#define DC_ADC_SMP_EMF         2u   /* sample time code of the motor terminal: 2 = 28 cycles (verify against RM0090) */
-#define DC_EMF_LEAD_TICKS      96u  /* the off-time sample starts this many timer ticks before the end of the period (96 = 6 us) */
+#define DC_ADC_SMP_ON          1u   /* sample time code of the current and bus channels: 1 = 15 ADC clock cycles (ST LL_ADC_SAMPLINGTIME_15CYCLES) */
+#define DC_ADC_SMP_EMF         2u   /* sample time code of the motor terminal: 2 = 28 cycles (LL_ADC_SAMPLINGTIME_28CYCLES) */
+#define DC_EMF_LEAD_TICKS      96u  /* BR_EMF_IN_PWM only: the off-time sample starts this many timer ticks before the end of the period (96 = 6 us) */
+#define DC_WIN_AVG             4u   /* BR_EMF_WINDOW: conversions summed in each of the two terminal samples of a window */
 #define DC_ADC_SPIN            400u /* loop passes to wait for one conversion: about 100 us at most, then the ADC counts as failed */
 
 #endif
